@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<entity-facade-xml type="seed">
+    <!-- MCP User Groups -->
+    <moqui.security.UserGroup userGroupId="MCP_POP_USER" description="MCP Pop Rest Store Users"/>
+
+    <!-- Artifact Group for PopRestStore Services -->
+    <moqui.security.ArtifactGroup artifactGroupId="McpPopRestStoreServices" description="MCP PopRestStore Services"/>
+
+    <!-- Artifact Group Members (all services from pop.rest.xml) -->
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.StoreServices.get#StoreInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <!--<moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.SearchServices.search#All" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>-->
+    <!--<moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.login#Customer" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.logout#Customer" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.register#Customer" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.reset#Password" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+  -->
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.StoreServices.get#Geos" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="org.moqui.impl.BasicServices.get#GeoRegionsForDropDown" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.StoreServices.get#Locales" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.StoreServices.get#TimeZones" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.get#ProductInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.get#ProductReviews" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.create#ProductReview" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.get#ProductVariantsDisplayInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.find#ProductContent" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.get#ProductQuantity" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.get#CategoryProducts" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.get#SortedProductList" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.ProductServices.get#CategoryInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.get#CartInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.add#Product" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.update#OrderProductQuantity" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.delete#OrderItem" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="mantle.product.PromotionServices.add#OrderPromoCode" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="mantle.product.PromotionServices.remove#OrderPromoCode" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.get#ShippingOptions" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.set#BillingShippingInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.place#CartOrder" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.get#CustomerInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.update#Customer" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.update#CustomerPassword" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.get#PaymentMethods" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.store#CreditCard" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.delete#PaymentMethod" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.get#ShippingAddresses" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.store#ShippingAddress" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CustomerServices.delete#ShippingAddress" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.get#CustomerOrders" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="McpPopRestStoreServices" artifactName="popstore.CartServices.get#OrderInfo" inheritAuthz="Y" artifactTypeEnumId="AT_SERVICE"/>
+
+    <!-- Artifact Authz for ALL_USERS group -->
+    <moqui.security.ArtifactAuthz artifactGroupId="McpPopRestStoreServices" userGroupId="MCP_POP_USER" authzTypeEnumId="AUTHZT_ALLOW" authzActionEnumId="AUTHZA_ALL"/>
+
+    <!-- MCP User Accounts -->
+    <moqui.security.UserAccount userId="MCP_POP_USER" username="mcp-pop-user" currentPassword="16ac58bbfa332c1c55bd98b53e60720bfa90d394" passwordHashType="SHA"/>
+
+    <!-- Add MCP users to MCP user groups -->
+    <moqui.security.UserGroupMember userGroupId="MCP_POP_USER" userId="MCP_POP_USER" fromDate="2025-01-01 00:00:00.000"/>
+</entity-facade-xml>
+

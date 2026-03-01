@@ -1,0 +1,311 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- This software is in the public domain under CC0 1.0 Universal plus a
+     Grant of Patent License.
+
+     To the extent possible under law, the author(s) have dedicated all
+     copyright and related and neighboring rights to this software to the
+     public domain worldwide. This software is distributed without any warranty.
+
+     You should have received a copy of the CC0 Public Domain Dedication
+     along with this software (see the LICENSE.md file). If not, see
+     <https://creativecommons.org/publicdomain/zero/1.0/>. -->
+
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <!-- MCP Product List Tool Service -->
+
+    <service verb="list" noun="Products" authenticate="true" allow-remote="true" transaction-timeout="120">
+        <description>
+            List products with flexible filtering options. Returns product details including name, description,
+            type, class, status, pricing info, and availability. Supports search by name, ID, type, class,
+            status, category, and owner party.
+        </description>
+        <in-parameters>
+            <parameter name="productId">
+                <description>Filter by exact product ID</description>
+            </parameter>
+            <parameter name="pseudoId">
+                <description>Filter by pseudo ID (alternate product identifier)</description>
+            </parameter>
+            <parameter name="productName">
+                <description>Filter by product name (supports partial match with % wildcard)</description>
+            </parameter>
+            <parameter name="productTypeEnumId">
+                <description>Filter by product type (e.g., PtAsset, PtDigital, PtService, PtVirtual)</description>
+            </parameter>
+            <parameter name="productClassEnumId">
+                <description>Filter by product class</description>
+            </parameter>
+            <parameter name="statusId">
+                <description>Filter by product status</description>
+            </parameter>
+            <parameter name="ownerPartyId">
+                <description>Filter by owner party ID</description>
+            </parameter>
+            <parameter name="categoryId">
+                <description>Filter by product category ID (searches ProductCategoryMember)</description>
+            </parameter>
+            <parameter name="searchTerm">
+                <description>General search term - searches across productId, pseudoId, productName, and description</description>
+            </parameter>
+            <parameter name="activeOnly" type="Boolean" default="true">
+                <description>If true, only return active products (not discontinued). Default: true</description>
+            </parameter>
+            <parameter name="orderBy" type="List">
+                <description>List of fields to order by. Prefix with '-' for descending (e.g., ["-productName", "productId"])</description>
+            </parameter>
+            <parameter name="limit" type="Integer" default="100">
+                <description>Maximum number of products to return (default: 100, max: 500)</description>
+            </parameter>
+            <parameter name="offset" type="Integer" default="0">
+                <description>Number of records to skip for pagination (default: 0)</description>
+            </parameter>
+            <parameter name="includePrice" type="Boolean" default="false">
+                <description>If true, include current price information. Default: false</description>
+            </parameter>
+            <parameter name="includeCat" type="Boolean" default="false">
+                <description>If true, include category memberships. Default: false</description>
+            </parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map">
+                <description>Contains: products (list), productCount, hasMore, limit, offset</description>
+            </parameter>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.entity.EntityCondition
+                import groovy.json.JsonBuilder
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                ec.logger.info("MCP list_products: Starting product search")
+
+                // Validate and cap limit
+                def maxLimit = 500
+                if (limit == null) limit = 100
+                if (limit > maxLimit) {
+                    ec.logger.warn("MCP list_products: Requested limit ${limit} exceeds max ${maxLimit}, capping to ${maxLimit}")
+                    limit = maxLimit
+                }
+                if (limit < 1) limit = 1
+
+                // Validate offset
+                if (offset == null) offset = 0
+                if (offset < 0) offset = 0
+
+                // Build product find query
+                def productFind = ec.entity.find("mantle.product.Product")
+
+                // Apply filters
+                if (productId) {
+                    productFind.condition("productId", productId)
+                }
+
+                if (pseudoId) {
+                    productFind.condition("pseudoId", pseudoId)
+                }
+
+                if (productName) {
+                    if (productName.contains("%")) {
+                        productFind.condition("productName", EntityCondition.LIKE, productName)
+                    } else {
+                        productFind.condition("productName", EntityCondition.LIKE, "%${productName}%")
+                    }
+                }
+
+                if (productTypeEnumId) {
+                    productFind.condition("productTypeEnumId", productTypeEnumId)
+                }
+
+                if (productClassEnumId) {
+                    productFind.condition("productClassEnumId", productClassEnumId)
+                }
+
+                if (statusId) {
+                    productFind.condition("statusId", statusId)
+                }
+
+                if (ownerPartyId) {
+                    productFind.condition("ownerPartyId", ownerPartyId)
+                }
+
+                // Handle general search term
+                if (searchTerm) {
+                    def searchPattern = "%${searchTerm}%"
+                    def searchConditions = ec.entity.conditionFactory.makeCondition([
+                        ec.entity.conditionFactory.makeCondition("productId", EntityCondition.LIKE, searchPattern),
+                        ec.entity.conditionFactory.makeCondition("pseudoId", EntityCondition.LIKE, searchPattern),
+                        ec.entity.conditionFactory.makeCondition("productName", EntityCondition.LIKE, searchPattern),
+                        ec.entity.conditionFactory.makeCondition("description", EntityCondition.LIKE, searchPattern)
+                    ], EntityCondition.OR)
+                    productFind.condition(searchConditions)
+                }
+
+                // Filter active products only (not discontinued)
+                if (activeOnly) {
+                    def now = ec.user.nowTimestamp
+                    def activeConditions = ec.entity.conditionFactory.makeCondition([
+                        ec.entity.conditionFactory.makeCondition("salesDiscontinuationDate", EntityCondition.IS_NULL, null),
+                        ec.entity.conditionFactory.makeCondition("salesDiscontinuationDate", EntityCondition.GREATER_THAN, now)
+                    ], EntityCondition.OR)
+                    productFind.condition(activeConditions)
+                }
+
+                // Handle category filter - need to find products in category first
+                def categoryProductIds = null
+                if (categoryId) {
+                    def categoryMembers = ec.entity.find("mantle.product.category.ProductCategoryMember")
+                        .condition("productCategoryId", categoryId)
+                        .conditionDate("fromDate", "thruDate", ec.user.nowTimestamp)
+                        .selectField("productId")
+                        .list()
+
+                    categoryProductIds = categoryMembers.collect { it.productId }
+                    if (categoryProductIds) {
+                        productFind.condition("productId", EntityCondition.IN, categoryProductIds)
+                    } else {
+                        // No products in category, return empty result
+                        result = [
+                            products: [],
+                            productCount: 0,
+                            hasMore: false,
+                            limit: limit,
+                            offset: offset,
+                            executionTime: (System.currentTimeMillis() - startTime) / 1000.0
+                        ]
+                        return
+                    }
+                }
+
+                // Apply ordering
+                if (orderBy) {
+                    productFind.orderBy(orderBy)
+                } else {
+                    productFind.orderBy(["productName", "productId"])
+                }
+
+                // Apply pagination - fetch one extra to check hasMore
+                productFind.offset(offset)
+                productFind.limit(limit + 1)
+
+                // Execute query
+                def productList = productFind.list()
+
+                // Check if there are more records
+                def hasMore = productList.size() > limit
+                if (hasMore) {
+                    productList = productList.take(limit)
+                }
+
+                // Build product results with additional info
+                def products = []
+                for (product in productList) {
+                    def productData = [
+                        productId: product.productId,
+                        pseudoId: product.pseudoId,
+                        productName: product.productName,
+                        description: product.description,
+                        productTypeEnumId: product.productTypeEnumId,
+                        productClassEnumId: product.productClassEnumId,
+                        statusId: product.statusId,
+                        ownerPartyId: product.ownerPartyId,
+                        taxable: product.taxable,
+                        returnable: product.returnable,
+                        requireInventory: product.requireInventory,
+                        chargeShipping: product.chargeShipping,
+                        salesIntroductionDate: product.salesIntroductionDate,
+                        salesDiscontinuationDate: product.salesDiscontinuationDate
+                    ]
+
+                    // Get type and class descriptions
+                    if (product.productTypeEnumId) {
+                        def typeEnum = ec.entity.find("moqui.basic.Enumeration")
+                            .condition("enumId", product.productTypeEnumId)
+                            .useCache(true)
+                            .one()
+                        if (typeEnum) {
+                            productData.productTypeName = typeEnum.description
+                        }
+                    }
+
+                    if (product.productClassEnumId) {
+                        def classEnum = ec.entity.find("moqui.basic.Enumeration")
+                            .condition("enumId", product.productClassEnumId)
+                            .useCache(true)
+                            .one()
+                        if (classEnum) {
+                            productData.productClassName = classEnum.description
+                        }
+                    }
+
+                    // Get status description
+                    if (product.statusId) {
+                        def status = ec.entity.find("moqui.basic.StatusItem")
+                            .condition("statusId", product.statusId)
+                            .useCache(true)
+                            .one()
+                        if (status) {
+                            productData.statusName = status.description
+                        }
+                    }
+
+                    // Include price information if requested
+                    if (includePrice) {
+                        def priceResult = ec.service.sync().name("mantle.product.PriceServices.get#ProductPrice")
+                            .parameters([productId: product.productId])
+                            .call()
+
+                        if (priceResult) {
+                            productData.price = [
+                                price: priceResult.price,
+                                listPrice: priceResult.listPrice,
+                                priceUomId: priceResult.priceUomId
+                            ]
+                        }
+                    }
+
+                    // Include category memberships if requested
+                    if (includeCat) {
+                        def categories = ec.entity.find("mantle.product.category.ProductCategoryMember")
+                            .condition("productId", product.productId)
+                            .conditionDate("fromDate", "thruDate", ec.user.nowTimestamp)
+                            .list()
+
+                        productData.categories = categories.collect { catMember ->
+                            def category = ec.entity.find("mantle.product.category.ProductCategory")
+                                .condition("productCategoryId", catMember.productCategoryId)
+                                .useCache(true)
+                                .one()
+                            [
+                                productCategoryId: catMember.productCategoryId,
+                                categoryName: category?.categoryName,
+                                sequenceNum: catMember.sequenceNum
+                            ]
+                        }
+                    }
+
+                    products << productData
+                }
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                result = [
+                    products: products,
+                    productCount: products.size(),
+                    hasMore: hasMore,
+                    limit: limit,
+                    offset: offset,
+                    executionTime: executionTime
+                ]
+
+                ec.logger.info("MCP list_products: Returned ${products.size()} products (hasMore: ${hasMore}) in ${executionTime}s")
+            ]]></script>
+        </actions>
+    </service>
+
+</services>
+

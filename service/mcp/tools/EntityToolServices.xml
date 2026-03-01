@@ -1,0 +1,760 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- This software is in the public domain under CC0 1.0 Universal plus a
+     Grant of Patent License.
+
+     To the extent possible under law, the author(s) have dedicated all
+     copyright and related and neighboring rights to this software to the
+     public domain worldwide. This software is distributed without any warranty.
+
+     You should have received a copy of the CC0 Public Domain Dedication
+     along with this software (see the LICENSE.md file). If not, see
+     <https://creativecommons.org/publicdomain/zero/1.0/>. -->
+
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <!-- MCP Entity Find Tool Service -->
+    <service verb="entity" noun="Find" authenticate="true" allow-remote="true" transaction-timeout="120">
+        <description>
+            Find entity records with flexible query conditions. Supports filtering, ordering, pagination, and field selection.
+            Use MCP resources/read with uri moqui://entity/{entityName} to get entity schema (fields, relationships, indexes) before querying.
+        </description>
+        <in-parameters>
+            <parameter name="entityName" required="true">
+                <description>Full entity name (e.g., mantle.order.OrderHeader, mantle.product.Product)</description>
+            </parameter>
+            <parameter name="conditions" type="Map">
+                <description>Map of field conditions. Supports simple equality (fieldName: value) or complex conditions
+                    (fieldName: {operator: 'like', value: '%test%'}). Operators: equals, not-equals, less, less-equals,
+                    greater, greater-equals, like, not-like, in, not-in, between, is-null, is-not-null</description>
+            </parameter>
+            <parameter name="orderBy" type="List">
+                <description>List of fields to order by. Prefix with '-' for descending (e.g., ["-placedDate", "orderId"])</description>
+            </parameter>
+            <parameter name="selectFields" type="List">
+                <description>List of field names to select. If not specified, all fields are returned.</description>
+            </parameter>
+            <parameter name="limit" type="Integer" default="100">
+                <description>Maximum number of records to return (default: 100, max: 1000)</description>
+            </parameter>
+            <parameter name="offset" type="Integer" default="0">
+                <description>Number of records to skip for pagination (default: 0)</description>
+            </parameter>
+            <parameter name="distinct" type="Boolean" default="false">
+                <description>If true, return only distinct rows</description>
+            </parameter>
+            <parameter name="useCache" type="Boolean" default="true">
+                <description>If true, use entity cache for better performance</description>
+            </parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map">
+                <description>Contains: entityName, records (list of entity data), recordCount, hasMore, limit, offset</description>
+            </parameter>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.entity.EntityDefinition
+                import org.moqui.entity.EntityCondition
+                import groovy.json.JsonBuilder
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                ec.logger.info("MCP entity_find: Starting query for entity ${entityName}")
+
+                // Validate entity exists
+                if (!ec.entity.isEntityDefined(entityName)) {
+                    throw new IllegalArgumentException("Entity not found: ${entityName}. Use MCP resources/list to see available entities.")
+                }
+
+                // Get entity definition for validation
+                EntityDefinition ed = ec.entity.getEntityDefinition(entityName)
+                if (!ed) {
+                    throw new IllegalArgumentException("Could not get EntityDefinition for: ${entityName}")
+                }
+
+                // Validate and cap limit
+                def maxLimit = 1000
+                if (limit == null) limit = 100
+                if (limit > maxLimit) {
+                    ec.logger.warn("MCP entity_find: Requested limit ${limit} exceeds max ${maxLimit}, capping to ${maxLimit}")
+                    limit = maxLimit
+                }
+                if (limit < 1) limit = 1
+
+                // Validate offset
+                if (offset == null) offset = 0
+                if (offset < 0) offset = 0
+
+                // Build entity find
+                def entityFind = ec.entity.find(entityName)
+
+                // Apply select fields if specified
+                if (selectFields) {
+                    def validFields = ed.getAllFieldNames()
+                    def invalidFields = selectFields.findAll { !validFields.contains(it) }
+                    if (invalidFields) {
+                        throw new IllegalArgumentException("Invalid fields for ${entityName}: ${invalidFields.join(', ')}. Valid fields: ${validFields.join(', ')}")
+                    }
+                    entityFind.selectFields(selectFields)
+                }
+
+                // Apply conditions
+                if (conditions) {
+                    def validFields = ed.getAllFieldNames()
+
+                    conditions.each { fieldName, conditionValue ->
+                        // Validate field exists
+                        if (!validFields.contains(fieldName)) {
+                            throw new IllegalArgumentException("Invalid field '${fieldName}' for ${entityName}. Valid fields: ${validFields.join(', ')}")
+                        }
+
+                        if (conditionValue instanceof Map) {
+                            // Complex condition with operator
+                            def operator = conditionValue.operator?.toString()?.toLowerCase()
+                            def value = conditionValue.value
+
+                            switch (operator) {
+                                case 'equals':
+                                case 'eq':
+                                case null:
+                                    entityFind.condition(fieldName, EntityCondition.EQUALS, value)
+                                    break
+                                case 'not-equals':
+                                case 'neq':
+                                case 'ne':
+                                    entityFind.condition(fieldName, EntityCondition.NOT_EQUAL, value)
+                                    break
+                                case 'less':
+                                case 'lt':
+                                    entityFind.condition(fieldName, EntityCondition.LESS_THAN, value)
+                                    break
+                                case 'less-equals':
+                                case 'lte':
+                                case 'le':
+                                    entityFind.condition(fieldName, EntityCondition.LESS_THAN_EQUAL_TO, value)
+                                    break
+                                case 'greater':
+                                case 'gt':
+                                    entityFind.condition(fieldName, EntityCondition.GREATER_THAN, value)
+                                    break
+                                case 'greater-equals':
+                                case 'gte':
+                                case 'ge':
+                                    entityFind.condition(fieldName, EntityCondition.GREATER_THAN_EQUAL_TO, value)
+                                    break
+                                case 'like':
+                                    entityFind.condition(fieldName, EntityCondition.LIKE, value)
+                                    break
+                                case 'not-like':
+                                    entityFind.condition(fieldName, EntityCondition.NOT_LIKE, value)
+                                    break
+                                case 'in':
+                                    if (value instanceof List) {
+                                        entityFind.condition(fieldName, EntityCondition.IN, value)
+                                    } else {
+                                        entityFind.condition(fieldName, EntityCondition.IN, [value])
+                                    }
+                                    break
+                                case 'not-in':
+                                    if (value instanceof List) {
+                                        entityFind.condition(fieldName, EntityCondition.NOT_IN, value)
+                                    } else {
+                                        entityFind.condition(fieldName, EntityCondition.NOT_IN, [value])
+                                    }
+                                    break
+                                case 'between':
+                                    if (value instanceof List && value.size() >= 2) {
+                                        entityFind.condition(fieldName, EntityCondition.BETWEEN, value)
+                                    } else {
+                                        throw new IllegalArgumentException("'between' operator requires a list with two values for field ${fieldName}")
+                                    }
+                                    break
+                                case 'is-null':
+                                    entityFind.condition(fieldName, EntityCondition.IS_NULL, null)
+                                    break
+                                case 'is-not-null':
+                                    entityFind.condition(fieldName, EntityCondition.IS_NOT_NULL, null)
+                                    break
+                                default:
+                                    throw new IllegalArgumentException("Unknown operator '${operator}' for field ${fieldName}. Supported: equals, not-equals, less, less-equals, greater, greater-equals, like, not-like, in, not-in, between, is-null, is-not-null")
+                            }
+                        } else {
+                            // Simple equality condition
+                            entityFind.condition(fieldName, conditionValue)
+                        }
+                    }
+                }
+
+                // Apply ordering
+                if (orderBy) {
+                    def validFields = ed.getAllFieldNames()
+                    orderBy.each { orderField ->
+                        def fieldName = orderField.startsWith('-') || orderField.startsWith('+') ? orderField.substring(1) : orderField
+                        if (!validFields.contains(fieldName)) {
+                            throw new IllegalArgumentException("Invalid orderBy field '${fieldName}' for ${entityName}. Valid fields: ${validFields.join(', ')}")
+                        }
+                    }
+                    entityFind.orderBy(orderBy)
+                }
+
+                // Apply distinct
+                if (distinct) {
+                    entityFind.distinct(true)
+                }
+
+                // Apply cache setting
+                if (useCache != null) {
+                    entityFind.useCache(useCache)
+                }
+
+                // Apply pagination
+                entityFind.offset(offset)
+                entityFind.limit(limit + 1) // Fetch one extra to check if there are more records
+
+                // Execute query
+                def entityList = entityFind.list()
+
+                // Check if there are more records
+                def hasMore = entityList.size() > limit
+                if (hasMore) {
+                    entityList = entityList.take(limit)
+                }
+
+                // Convert to plain maps for JSON serialization
+                def records = entityList.collect { entity ->
+                    def record = [:]
+                    if (selectFields) {
+                        selectFields.each { fieldName ->
+                            record[fieldName] = entity.get(fieldName)
+                        }
+                    } else {
+                        ed.getAllFieldNames().each { fieldName ->
+                            record[fieldName] = entity.get(fieldName)
+                        }
+                    }
+                    return record
+                }
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                result = [
+                    entityName: entityName,
+                    records: records,
+                    recordCount: records.size(),
+                    hasMore: hasMore,
+                    limit: limit,
+                    offset: offset,
+                    executionTime: executionTime
+                ]
+
+                ec.logger.info("MCP entity_find: Returned ${records.size()} records for ${entityName} (hasMore: ${hasMore}) in ${executionTime}s")
+            ]]></script>
+        </actions>
+    </service>
+
+    <!-- MCP Entity Metadata Tool Service -->
+    <service verb="entity" noun="Metadata" authenticate="true" allow-remote="true" transaction-timeout="60">
+        <description>
+            Get detailed metadata/schema information for an entity. Returns fields (with types, descriptions, allowed values),
+            relationships, indexes, and primary key information. Use this before querying an entity to understand its structure.
+        </description>
+        <in-parameters>
+            <parameter name="entityName" required="true">
+                <description>Full entity name (e.g., mantle.order.OrderHeader, mantle.product.Product)</description>
+            </parameter>
+            <parameter name="includeAllowedValues" type="Boolean" default="true">
+                <description>If true, include allowed values for Status and Enumeration fields (default: true)</description>
+            </parameter>
+            <parameter name="includeRelationships" type="Boolean" default="true">
+                <description>If true, include relationship information (default: true)</description>
+            </parameter>
+            <parameter name="includeIndexes" type="Boolean" default="true">
+                <description>If true, include index information (default: true)</description>
+            </parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map">
+                <description>Contains: entityName, shortName, description, groupName, isViewEntity, primaryKey, fields, relationships, indexes</description>
+            </parameter>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.entity.EntityDefinition
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                ec.logger.info("MCP entity_metadata: Getting metadata for entity ${entityName}")
+
+                // Validate entity exists
+                if (!ec.entity.isEntityDefined(entityName)) {
+                    throw new IllegalArgumentException("Entity not found: ${entityName}. Use MCP resources/list to see available entities.")
+                }
+
+                // Get entity definition
+                EntityDefinition ed = ec.entity.getEntityDefinition(entityName)
+                if (!ed) {
+                    throw new IllegalArgumentException("Could not get EntityDefinition for: ${entityName}")
+                }
+
+                // Helper function to get allowed values for Status/Enum fields
+                def getFieldAllowedValues = { EntityDefinition entityDef, String fieldName ->
+                    def allowedValues = null
+                    try {
+                        // Find relationship where this field is the key field
+                        def relationships = entityDef.getRelationshipsInfo(false)
+                        for (rel in relationships) {
+                            // Check if this field is a key in this relationship
+                            if (rel.keyMap.containsKey(fieldName)) {
+                                def relatedEntityName = rel.relatedEntityName
+
+                                // Check if related to StatusItem
+                                if (relatedEntityName == "moqui.basic.StatusItem") {
+                                    def statusTypeId = rel.keyValueMap?.get("statusTypeId")
+                                    if (!statusTypeId && rel.title) {
+                                        statusTypeId = rel.title
+                                    }
+
+                                    if (statusTypeId) {
+                                        def statusList = ec.entity.find("moqui.basic.StatusItem")
+                                            .condition("statusTypeId", statusTypeId)
+                                            .orderBy("sequenceNum")
+                                            .useCache(true)
+                                            .disableAuthz()
+                                            .list()
+
+                                        if (statusList) {
+                                            allowedValues = statusList.collect { status ->
+                                                [value: status.statusId, label: status.description ?: status.statusId]
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                                // Check if related to Enumeration
+                                else if (relatedEntityName == "moqui.basic.Enumeration") {
+                                    def enumTypeId = rel.keyValueMap?.get("enumTypeId")
+                                    if (!enumTypeId && rel.title) {
+                                        enumTypeId = rel.title
+                                    }
+
+                                    if (enumTypeId) {
+                                        def enumList = ec.entity.find("moqui.basic.Enumeration")
+                                            .condition("enumTypeId", enumTypeId)
+                                            .orderBy("sequenceNum")
+                                            .useCache(true)
+                                            .disableAuthz()
+                                            .list()
+
+                                        if (enumList) {
+                                            allowedValues = enumList.collect { enumItem ->
+                                                [value: enumItem.enumId, label: enumItem.description ?: enumItem.enumId]
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        ec.logger.debug("Could not get allowed values for field ${fieldName}: ${e.message}")
+                    }
+                    return allowedValues
+                }
+
+                // Build entity description
+                def description = "Moqui entity: ${entityName}"
+                if (ed.isViewEntity) {
+                    description = "Moqui ViewEntity: ${entityName}"
+                }
+                def entityDescription = ed?.internalEntityNode?.first('description')?.text?.trim()
+                if (entityDescription) {
+                    description = entityDescription
+                }
+
+                // Build detailed fields information
+                def fields = ed.getAllFieldNames().collect { fieldName ->
+                    def fieldInfo = ed.getFieldInfo(fieldName)
+                    def fieldDesc = fieldInfo.fieldNode?.first('description')?.text?.trim() ?: "Field: ${fieldName}"
+
+                    // Get SQL type for better LLM understanding
+                    def sqlType = null
+                    try {
+                        sqlType = ed.efi.getFieldSqlType(fieldInfo.type, ed)
+                    } catch (Exception e) {
+                        sqlType = fieldInfo.type
+                    }
+
+                    def fieldDef = [
+                        name: fieldName,
+                        type: fieldInfo.type,
+                        sqlType: sqlType,
+                        javaType: fieldInfo.javaType,
+                        description: fieldDesc,
+                        isPrimaryKey: ed.getPkFieldNames().contains(fieldName)
+                    ]
+
+                    // Get allowed values for status/enum fields if requested
+                    if (includeAllowedValues) {
+                        def allowedValues = getFieldAllowedValues(ed, fieldName)
+                        if (allowedValues) {
+                            fieldDef.allowedValues = allowedValues
+                        }
+                    }
+
+                    return fieldDef
+                }
+
+                // Build relationships information if requested
+                def relationships = []
+                if (includeRelationships) {
+                    relationships = ed.getRelationshipsInfo(true).collect { rel ->
+                        def relDef = [
+                            name: rel.shortAlias ?: rel.relationshipName,
+                            title: rel.title,
+                            targetEntity: rel.relatedEntityName,
+                            type: rel.type,
+                            keyMap: rel.keyMap
+                        ]
+                        if (rel.keyValueMap) {
+                            relDef.keyValueMap = rel.keyValueMap
+                        }
+                        return relDef
+                    }
+                }
+
+                // Build indexes information if requested
+                def indexes = []
+                if (includeIndexes) {
+                    indexes = ed.getEntityNode().children("index").collect { indexNode ->
+                        [
+                            name: indexNode.attribute("name"),
+                            unique: "true".equals(indexNode.attribute("unique")),
+                            fields: indexNode.children("index-field").collect { indexFieldNode ->
+                                indexFieldNode.attribute("name")
+                            }
+                        ]
+                    }
+                }
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                // Build the result
+                result = [
+                    entityName: ed.fullEntityName,
+                    shortName: entityName.contains('.') ? entityName.substring(entityName.lastIndexOf('.') + 1) : entityName,
+                    description: description,
+                    groupName: ed.groupName,
+                    isViewEntity: ed.isViewEntity,
+                    primaryKey: ed.getPkFieldNames(),
+                    fieldCount: fields.size(),
+                    fields: fields,
+                    relationshipCount: relationships.size(),
+                    relationships: relationships,
+                    indexCount: indexes.size(),
+                    indexes: indexes,
+                    executionTime: executionTime
+                ]
+
+                ec.logger.info("MCP entity_metadata: Returned metadata for ${entityName} with ${fields.size()} fields, ${relationships.size()} relationships, ${indexes.size()} indexes in ${executionTime}s")
+            ]]></script>
+        </actions>
+    </service>
+
+    <!-- MCP Entity Find One Tool Service -->
+    <service verb="entity" noun="FindOne" authenticate="true" allow-remote="true" transaction-timeout="60">
+        <description>
+            Find a single entity record by its primary key. Returns the complete record or null if not found.
+            Use entity#Metadata or MCP resources/read to get the entity's primary key fields first.
+        </description>
+        <in-parameters>
+            <parameter name="entityName" required="true">
+                <description>Full entity name (e.g., mantle.order.OrderHeader, mantle.product.Product)</description>
+            </parameter>
+            <parameter name="primaryKey" type="Map" required="true">
+                <description>Map of primary key field names to values (e.g., {"orderId": "100001"} or {"orderId": "100001", "orderPartSeqId": "01"})</description>
+            </parameter>
+            <parameter name="selectFields" type="List">
+                <description>List of field names to select. If not specified, all fields are returned.</description>
+            </parameter>
+            <parameter name="useCache" type="Boolean" default="true">
+                <description>If true, use entity cache for better performance (default: true)</description>
+            </parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map">
+                <description>Contains: entityName, record (entity data or null), found (boolean), executionTime</description>
+            </parameter>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.entity.EntityDefinition
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                ec.logger.info("MCP entity_find_one: Finding ${entityName} with primaryKey ${primaryKey}")
+
+                // Validate entity exists
+                if (!ec.entity.isEntityDefined(entityName)) {
+                    throw new IllegalArgumentException("Entity not found: ${entityName}. Use MCP resources/list to see available entities.")
+                }
+
+                // Get entity definition for validation
+                EntityDefinition ed = ec.entity.getEntityDefinition(entityName)
+                if (!ed) {
+                    throw new IllegalArgumentException("Could not get EntityDefinition for: ${entityName}")
+                }
+
+                // Validate primary key fields
+                def pkFieldNames = ed.getPkFieldNames()
+                if (!primaryKey || primaryKey.isEmpty()) {
+                    throw new IllegalArgumentException("Primary key is required. Primary key fields for ${entityName}: ${pkFieldNames.join(', ')}")
+                }
+
+                // Check that all provided keys are valid PK fields
+                def invalidKeys = primaryKey.keySet().findAll { !pkFieldNames.contains(it) }
+                if (invalidKeys) {
+                    throw new IllegalArgumentException("Invalid primary key fields: ${invalidKeys.join(', ')}. Valid primary key fields for ${entityName}: ${pkFieldNames.join(', ')}")
+                }
+
+                // Check that all required PK fields are provided
+                def missingKeys = pkFieldNames.findAll { !primaryKey.containsKey(it) }
+                if (missingKeys) {
+                    throw new IllegalArgumentException("Missing required primary key fields: ${missingKeys.join(', ')}. All primary key fields for ${entityName}: ${pkFieldNames.join(', ')}")
+                }
+
+                // Validate select fields if specified
+                if (selectFields) {
+                    def validFields = ed.getAllFieldNames()
+                    def invalidFields = selectFields.findAll { !validFields.contains(it) }
+                    if (invalidFields) {
+                        throw new IllegalArgumentException("Invalid fields for ${entityName}: ${invalidFields.join(', ')}. Valid fields: ${validFields.join(', ')}")
+                    }
+                }
+
+                // Build and execute entity find one
+                def entityFindOne = ec.entity.find(entityName)
+
+                // Apply primary key conditions
+                primaryKey.each { fieldName, value ->
+                    entityFindOne.condition(fieldName, value)
+                }
+
+                // Apply select fields if specified
+                if (selectFields) {
+                    entityFindOne.selectFields(selectFields)
+                }
+
+                // Apply cache setting
+                if (useCache != null) {
+                    entityFindOne.useCache(useCache)
+                }
+
+                // Execute query
+                def entityValue = entityFindOne.one()
+
+                // Convert to plain map for JSON serialization
+                def record = null
+                if (entityValue) {
+                    record = [:]
+                    if (selectFields) {
+                        selectFields.each { fieldName ->
+                            record[fieldName] = entityValue.get(fieldName)
+                        }
+                    } else {
+                        ed.getAllFieldNames().each { fieldName ->
+                            record[fieldName] = entityValue.get(fieldName)
+                        }
+                    }
+                }
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                result = [
+                    entityName: entityName,
+                    primaryKey: primaryKey,
+                    record: record,
+                    found: record != null,
+                    executionTime: executionTime
+                ]
+
+                ec.logger.info("MCP entity_find_one: ${entityName} with ${primaryKey} - found: ${record != null} in ${executionTime}s")
+            ]]></script>
+        </actions>
+    </service>
+
+    <!-- MCP Entity Count Tool Service -->
+    <service verb="entity" noun="Count" authenticate="true" allow-remote="true" transaction-timeout="120">
+        <description>
+            Count entity records matching the given conditions. Returns the total count without fetching actual records.
+            Useful for pagination, checking existence, or getting statistics.
+        </description>
+        <in-parameters>
+            <parameter name="entityName" required="true">
+                <description>Full entity name (e.g., mantle.order.OrderHeader, mantle.product.Product)</description>
+            </parameter>
+            <parameter name="conditions" type="Map">
+                <description>Map of field conditions. Supports simple equality (fieldName: value) or complex conditions
+                    (fieldName: {operator: 'like', value: '%test%'}). Operators: equals, not-equals, less, less-equals,
+                    greater, greater-equals, like, not-like, in, not-in, between, is-null, is-not-null</description>
+            </parameter>
+            <parameter name="distinct" type="Boolean" default="false">
+                <description>If true, count only distinct rows (default: false)</description>
+            </parameter>
+            <parameter name="useCache" type="Boolean" default="true">
+                <description>If true, use entity cache for better performance (default: true)</description>
+            </parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map">
+                <description>Contains: entityName, count (total matching records), conditions, executionTime</description>
+            </parameter>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.entity.EntityDefinition
+                import org.moqui.entity.EntityCondition
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                ec.logger.info("MCP entity_count: Counting ${entityName} with conditions ${conditions}")
+
+                // Validate entity exists
+                if (!ec.entity.isEntityDefined(entityName)) {
+                    throw new IllegalArgumentException("Entity not found: ${entityName}. Use MCP resources/list to see available entities.")
+                }
+
+                // Get entity definition for validation
+                EntityDefinition ed = ec.entity.getEntityDefinition(entityName)
+                if (!ed) {
+                    throw new IllegalArgumentException("Could not get EntityDefinition for: ${entityName}")
+                }
+
+                // Build entity find
+                def entityFind = ec.entity.find(entityName)
+
+                // Apply conditions
+                if (conditions) {
+                    def validFields = ed.getAllFieldNames()
+
+                    conditions.each { fieldName, conditionValue ->
+                        // Validate field exists
+                        if (!validFields.contains(fieldName)) {
+                            throw new IllegalArgumentException("Invalid field '${fieldName}' for ${entityName}. Valid fields: ${validFields.join(', ')}")
+                        }
+
+                        if (conditionValue instanceof Map) {
+                            // Complex condition with operator
+                            def operator = conditionValue.operator?.toString()?.toLowerCase()
+                            def value = conditionValue.value
+
+                            switch (operator) {
+                                case 'equals':
+                                case 'eq':
+                                case null:
+                                    entityFind.condition(fieldName, EntityCondition.EQUALS, value)
+                                    break
+                                case 'not-equals':
+                                case 'neq':
+                                case 'ne':
+                                    entityFind.condition(fieldName, EntityCondition.NOT_EQUAL, value)
+                                    break
+                                case 'less':
+                                case 'lt':
+                                    entityFind.condition(fieldName, EntityCondition.LESS_THAN, value)
+                                    break
+                                case 'less-equals':
+                                case 'lte':
+                                case 'le':
+                                    entityFind.condition(fieldName, EntityCondition.LESS_THAN_EQUAL_TO, value)
+                                    break
+                                case 'greater':
+                                case 'gt':
+                                    entityFind.condition(fieldName, EntityCondition.GREATER_THAN, value)
+                                    break
+                                case 'greater-equals':
+                                case 'gte':
+                                case 'ge':
+                                    entityFind.condition(fieldName, EntityCondition.GREATER_THAN_EQUAL_TO, value)
+                                    break
+                                case 'like':
+                                    entityFind.condition(fieldName, EntityCondition.LIKE, value)
+                                    break
+                                case 'not-like':
+                                    entityFind.condition(fieldName, EntityCondition.NOT_LIKE, value)
+                                    break
+                                case 'in':
+                                    if (value instanceof List) {
+                                        entityFind.condition(fieldName, EntityCondition.IN, value)
+                                    } else {
+                                        entityFind.condition(fieldName, EntityCondition.IN, [value])
+                                    }
+                                    break
+                                case 'not-in':
+                                    if (value instanceof List) {
+                                        entityFind.condition(fieldName, EntityCondition.NOT_IN, value)
+                                    } else {
+                                        entityFind.condition(fieldName, EntityCondition.NOT_IN, [value])
+                                    }
+                                    break
+                                case 'between':
+                                    if (value instanceof List && value.size() >= 2) {
+                                        entityFind.condition(fieldName, EntityCondition.BETWEEN, value)
+                                    } else {
+                                        throw new IllegalArgumentException("'between' operator requires a list with two values for field ${fieldName}")
+                                    }
+                                    break
+                                case 'is-null':
+                                    entityFind.condition(fieldName, EntityCondition.IS_NULL, null)
+                                    break
+                                case 'is-not-null':
+                                    entityFind.condition(fieldName, EntityCondition.IS_NOT_NULL, null)
+                                    break
+                                default:
+                                    throw new IllegalArgumentException("Unknown operator '${operator}' for field ${fieldName}. Supported: equals, not-equals, less, less-equals, greater, greater-equals, like, not-like, in, not-in, between, is-null, is-not-null")
+                            }
+                        } else {
+                            // Simple equality condition
+                            entityFind.condition(fieldName, conditionValue)
+                        }
+                    }
+                }
+
+                // Apply distinct
+                if (distinct) {
+                    entityFind.distinct(true)
+                }
+
+                // Apply cache setting
+                if (useCache != null) {
+                    entityFind.useCache(useCache)
+                }
+
+                // Execute count query
+                def count = entityFind.count()
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                result = [
+                    entityName: entityName,
+                    count: count,
+                    conditions: conditions ?: [:],
+                    distinct: distinct ?: false,
+                    executionTime: executionTime
+                ]
+
+                ec.logger.info("MCP entity_count: ${entityName} count = ${count} in ${executionTime}s")
+            ]]></script>
+        </actions>
+    </service>
+
+</services>
+

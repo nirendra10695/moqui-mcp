@@ -1,0 +1,268 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- This software is in the public domain under CC0 1.0 Universal plus a
+     Grant of Patent License.
+
+     To the extent possible under law, the author(s) have dedicated all
+     copyright and related and neighboring rights to this software to the
+     public domain worldwide. This software is distributed without any warranty.
+
+     You should have received a copy of the CC0 Public Domain Dedication
+     along with this software (see the LICENSE.md file). If not, see
+     <https://creativecommons.org/publicdomain/zero/1.0/>. -->
+
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <!-- MCP Party Tool Service -->
+
+    <service verb="get" noun="PartyInfo" authenticate="true" allow-remote="true" transaction-timeout="60">
+        <description>
+            Get comprehensive party information for LLM to explain party details. Returns basic party details,
+            roles, postal addresses, phone numbers, email addresses, and identifications.
+            Works for both Person and Organization party types.
+        </description>
+        <in-parameters>
+            <parameter name="partyId" required="true">
+                <description>The party ID to get information for</description>
+            </parameter>
+            <parameter name="includeRoles" type="Boolean" default="true">
+                <description>If true, include party roles. Default: true</description>
+            </parameter>
+            <parameter name="includeAddresses" type="Boolean" default="true">
+                <description>If true, include postal addresses. Default: true</description>
+            </parameter>
+            <parameter name="includePhones" type="Boolean" default="true">
+                <description>If true, include phone/telecom numbers. Default: true</description>
+            </parameter>
+            <parameter name="includeEmails" type="Boolean" default="true">
+                <description>If true, include email addresses. Default: true</description>
+            </parameter>
+            <parameter name="includeIdentifications" type="Boolean" default="true">
+                <description>If true, include party identifications (IDs, tax numbers, etc). Default: true</description>
+            </parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map">
+                <description>Contains: partyInfo (basic details), roles, addresses, phones, emails, identifications</description>
+            </parameter>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.entity.EntityCondition
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                ec.logger.info("MCP get_party_info: Getting party info for partyId=${partyId}")
+
+                def resultMap = [:]
+
+                // Get basic party information
+                def party = ec.entity.find("mantle.party.Party").condition("partyId", partyId).one()
+                if (!party) {
+                    resultMap.error = "Party not found with partyId: ${partyId}"
+                    result = resultMap
+                    return
+                }
+
+                def partyInfo = [
+                    partyId: party.partyId,
+                    pseudoId: party.pseudoId,
+                    partyTypeEnumId: party.partyTypeEnumId,
+                    disabled: party.disabled ?: "N",
+                    externalId: party.externalId,
+                    ownerPartyId: party.ownerPartyId,
+                    comments: party.comments
+                ]
+
+                // Get party type description
+                def partyTypeEnum = ec.entity.find("moqui.basic.Enumeration")
+                    .condition("enumId", party.partyTypeEnumId).one()
+                if (partyTypeEnum) {
+                    partyInfo.partyTypeName = partyTypeEnum.description
+                }
+
+                // Check if Person or Organization and get specific details
+                if (party.partyTypeEnumId == "PtyPerson") {
+                    def person = ec.entity.find("mantle.party.Person").condition("partyId", partyId).one()
+                    if (person) {
+                        partyInfo.firstName = person.firstName
+                        partyInfo.middleName = person.middleName
+                        partyInfo.lastName = person.lastName
+                        partyInfo.suffix = person.suffix
+                        partyInfo.nickname = person.nickname
+                        partyInfo.salutation = person.salutation
+                        partyInfo.personalTitle = person.personalTitle
+                        partyInfo.gender = person.gender
+                        partyInfo.birthDate = person.birthDate?.toString()
+                        partyInfo.occupation = person.occupation
+                        partyInfo.fullName = [person.salutation, person.firstName, person.middleName, person.lastName, person.suffix]
+                            .findAll { it }.join(" ")
+                    }
+                } else if (party.partyTypeEnumId == "PtyOrganization") {
+                    def org = ec.entity.find("mantle.party.Organization").condition("partyId", partyId).one()
+                    if (org) {
+                        partyInfo.organizationName = org.organizationName
+                        partyInfo.annualRevenue = org.annualRevenue
+                        partyInfo.numEmployees = org.numEmployees
+                        partyInfo.officeSiteName = org.officeSiteName
+                        partyInfo.fullName = org.organizationName
+                    }
+                }
+
+                resultMap.partyInfo = partyInfo
+
+                // Get party roles
+                if (includeRoles) {
+                    def rolesList = []
+                    def partyRoles = ec.entity.find("mantle.party.PartyRole")
+                        .condition("partyId", partyId).list()
+                    for (def pr in partyRoles) {
+                        def roleType = ec.entity.find("mantle.party.RoleType")
+                            .condition("roleTypeId", pr.roleTypeId).one()
+                        rolesList.add([
+                            roleTypeId: pr.roleTypeId,
+                            roleDescription: roleType?.description ?: pr.roleTypeId
+                        ])
+                    }
+                    resultMap.roles = rolesList
+                }
+
+                // Get postal addresses
+                if (includeAddresses) {
+                    def addressesList = []
+                    def postalAddresses = ec.entity.find("mantle.party.contact.PartyContactMechPostalAddress")
+                        .condition("partyId", partyId)
+                        .conditionDate("fromDate", "thruDate", ec.user.nowTimestamp)
+                        .list()
+                    for (def pa in postalAddresses) {
+                        def purposeEnum = ec.entity.find("mantle.party.contact.ContactMechPurpose")
+                            .condition("contactMechPurposeId", pa.contactMechPurposeId).one()
+                        def stateGeo = pa.stateProvinceGeoId ? ec.entity.find("moqui.basic.Geo")
+                            .condition("geoId", pa.stateProvinceGeoId).one() : null
+                        def countryGeo = pa.countryGeoId ? ec.entity.find("moqui.basic.Geo")
+                            .condition("geoId", pa.countryGeoId).one() : null
+
+                        def addressMap = [
+                            contactMechId: pa.contactMechId,
+                            purpose: purposeEnum?.description ?: pa.contactMechPurposeId,
+                            purposeId: pa.contactMechPurposeId,
+                            toName: pa.toName,
+                            attnName: pa.attnName,
+                            address1: pa.address1,
+                            address2: pa.address2,
+                            unitNumber: pa.unitNumber,
+                            city: pa.city,
+                            stateProvinceGeoId: pa.stateProvinceGeoId,
+                            stateProvinceName: stateGeo?.geoName,
+                            postalCode: pa.postalCode,
+                            postalCodeExt: pa.postalCodeExt,
+                            countryGeoId: pa.countryGeoId,
+                            countryName: countryGeo?.geoName
+                        ]
+
+                        // Build formatted address string
+                        def addrParts = []
+                        if (pa.address1) addrParts.add(pa.address1)
+                        if (pa.address2) addrParts.add(pa.address2)
+                        if (pa.unitNumber) addrParts.add("Unit ${pa.unitNumber}")
+                        def cityStateZip = [pa.city, stateGeo?.geoCodeAlpha2 ?: pa.stateProvinceGeoId, pa.postalCode]
+                            .findAll { it }.join(", ")
+                        if (cityStateZip) addrParts.add(cityStateZip)
+                        if (countryGeo?.geoName) addrParts.add(countryGeo.geoName)
+                        addressMap.formattedAddress = addrParts.join(", ")
+
+                        addressesList.add(addressMap)
+                    }
+                    resultMap.addresses = addressesList
+                }
+
+                // Get phone numbers
+                if (includePhones) {
+                    def phonesList = []
+                    def telecomNumbers = ec.entity.find("mantle.party.contact.PartyContactMechTelecomNumber")
+                        .condition("partyId", partyId)
+                        .conditionDate("fromDate", "thruDate", ec.user.nowTimestamp)
+                        .list()
+                    for (def tn in telecomNumbers) {
+                        def purposeEnum = ec.entity.find("mantle.party.contact.ContactMechPurpose")
+                            .condition("contactMechPurposeId", tn.contactMechPurposeId).one()
+
+                        def phoneMap = [
+                            contactMechId: tn.contactMechId,
+                            purpose: purposeEnum?.description ?: tn.contactMechPurposeId,
+                            purposeId: tn.contactMechPurposeId,
+                            countryCode: tn.countryCode,
+                            areaCode: tn.areaCode,
+                            contactNumber: tn.contactNumber
+                        ]
+
+                        // Build formatted phone number
+                        def phoneParts = []
+                        if (tn.countryCode) phoneParts.add("+${tn.countryCode}")
+                        if (tn.areaCode) phoneParts.add("(${tn.areaCode})")
+                        if (tn.contactNumber) phoneParts.add(tn.contactNumber)
+                        phoneMap.formattedPhone = phoneParts.join(" ")
+
+                        phonesList.add(phoneMap)
+                    }
+                    resultMap.phones = phonesList
+                }
+
+                // Get email addresses
+                if (includeEmails) {
+                    def emailsList = []
+                    def emailAddresses = ec.entity.find("mantle.party.contact.PartyContactMechInfo")
+                        .condition("partyId", partyId)
+                        .condition("contactMechTypeEnumId", "CmtEmailAddress")
+                        .conditionDate("fromDate", "thruDate", ec.user.nowTimestamp)
+                        .list()
+                    for (def em in emailAddresses) {
+                        def purposeEnum = ec.entity.find("mantle.party.contact.ContactMechPurpose")
+                            .condition("contactMechPurposeId", em.contactMechPurposeId).one()
+
+                        emailsList.add([
+                            contactMechId: em.contactMechId,
+                            purpose: purposeEnum?.description ?: em.contactMechPurposeId,
+                            purposeId: em.contactMechPurposeId,
+                            emailAddress: em.infoString
+                        ])
+                    }
+                    resultMap.emails = emailsList
+                }
+
+                // Get party identifications
+                if (includeIdentifications) {
+                    def identificationsList = []
+                    def partyIdents = ec.entity.find("mantle.party.PartyIdentification")
+                        .condition("partyId", partyId).list()
+                    for (def pi in partyIdents) {
+                        def idTypeEnum = ec.entity.find("moqui.basic.Enumeration")
+                            .condition("enumId", pi.partyIdTypeEnumId).one()
+
+                        identificationsList.add([
+                            partyIdTypeEnumId: pi.partyIdTypeEnumId,
+                            idTypeName: idTypeEnum?.description ?: pi.partyIdTypeEnumId,
+                            idValue: pi.idValue,
+                            issuedBy: pi.issuedBy,
+                            issuedByPartyId: pi.issuedByPartyId,
+                            issueDate: pi.issueDate?.toString(),
+                            expireDate: pi.expireDate?.toString()
+                        ])
+                    }
+                    resultMap.identifications = identificationsList
+                }
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                resultMap.executionTime = executionTime
+
+                ec.logger.info("MCP get_party_info: Completed in ${executionTime}s for partyId=${partyId}")
+
+                result = resultMap
+            ]]></script>
+        </actions>
+    </service>
+
+</services>
+

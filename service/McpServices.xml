@@ -1,0 +1,2089 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- This software is in the public domain under CC0 1.0 Universal plus a 
+     Grant of Patent License.
+
+     To the extent possible under law, the author(s) have dedicated all
+     copyright and related and neighboring rights to this software to the
+     public domain worldwide. This software is distributed without any warranty.
+
+     You should have received a copy of the CC0 Public Domain Dedication
+     along with this software (see the LICENSE.md file). If not, see
+     <https://creativecommons.org/publicdomain/zero/1.0/>. -->
+
+<services xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/service-definition-3.xsd">
+
+    <!-- MCP Services using Moqui's built-in JSON-RPC support -->
+
+    <service verb="mcp" noun="Initialize" authenticate="true" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP initialize request using Moqui authentication</description>
+        <in-parameters>
+            <parameter name="sessionId" required="false"/>
+            <parameter name="protocolVersion" required="true"/>
+            <parameter name="capabilities" type="Map"/>
+            <parameter name="clientInfo" type="Map"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.context.UserFacadeImpl.UserInfo
+                
+                ExecutionContext ec = context.ec
+                
+                // Permissions are handled by Moqui's artifact authorization system
+                // Users must be in appropriate groups (McpUser, MCP_BUSINESS) with access to McpServices artifact group
+                
+                // Disable authz to prevent automatic Visit updates during MCP operations
+                ec.artifactExecution.disableAuthz()
+                
+                // Get Visit (session) created by servlet and validate access
+                def visit = ec.entity.find("moqui.server.Visit")
+                    .condition("visitId", sessionId)
+                    .one()
+                
+                if (!visit) {
+                    throw new Exception("Invalid session: ${sessionId}")
+                }
+
+                logger.info("MCP Initialize: Found Visit for sessionId ${sessionId}, userId ${visit.userId}, userId from ec ${ec.user.userId}")
+                if (visit.userId != ec.user.userId) {
+                    throw new Exception("Access denied for session: ${sessionId}")
+                }
+                
+                // Update Visit with MCP initialization data
+                UserInfo adminUserInfo = null
+                try {
+                    adminUserInfo = ec.user.pushUser("ADMIN")
+                    def metadata = [:]
+                    try {
+                        metadata = groovy.json.JsonSlurper().parseText(visit.initialRequest ?: "{}") as Map
+                    } catch (Exception e) {
+                        ec.logger.debug("Failed to parse Visit metadata: ${e.message}")
+                    }
+                    
+                    metadata.mcpInitialized = true
+                    metadata.mcpProtocolVersion = protocolVersion
+                    metadata.mcpCapabilities = capabilities
+                    metadata.mcpClientInfo = clientInfo
+                    metadata.mcpInitializedAt = System.currentTimeMillis()
+                    
+                    // Session metadata stored in memory only - no Visit updates to prevent lock contention
+                    ec.logger.info("SESSIONID: ${sessionId} - metadata stored in memory")
+                } finally {
+                    if (adminUserInfo != null) {
+                        ec.user.popUser()
+                    }
+                }
+                
+                // Validate protocol version - support common MCP versions with version negotiation
+                def supportedVersions = ["2025-11-25", "2025-06-18", "2024-11-05", "2024-10-07", "2023-06-05"]
+                if (!supportedVersions.contains(protocolVersion)) {
+                    throw new Exception("Unsupported protocol version: ${protocolVersion}. Supported versions: ${supportedVersions.join(', ')}")
+                }
+                
+                // Get current user context (if authenticated)
+                def userId = ec.user.userId
+                def userAccountId = userId ? userId : null
+                
+                // Build server capabilities - don't fetch actual tools/resources during init
+                // Tools and resources will be discovered via separate list requests per MCP spec
+                def serverCapabilities = [
+                    tools: [listChanged: true],
+                    resources: [subscribe: true, listChanged: true],
+                    logging: [:]
+                ]
+                
+                // Build server info
+                def serverInfo = [
+                    name: "Moqui MCP Server",
+                    version: "2.0.1"
+                ]
+                
+                result = [
+                    protocolVersion: "2025-06-18",
+                    capabilities: serverCapabilities,
+                    serverInfo: serverInfo,
+                    sessionId: sessionId,
+                    instructions: """
+This MCP server provides access to Moqui ERP through a mix of service-based MCP tools and entity tools. You have access to both high-level service tools (like order and product services) and lower-level entity tools (such as `entity-find`).
+
+### General Guideline:
+1. **Discover Entities**: Use `resources/list` to find available entities.
+
+2. **Read Entity Schema First**: Before using any entity tool that queries or mutates data (like `entity-find`), always call `resources/read` on that entity first to understand its structure.
+
+3. **Prefer Service Tools When Available**: If a suitable service tool exists for the task (for example, retrieving order details), prefer using that service tool over multiple entity-level queries. Service tools often encapsulate business logic and can return more comprehensive results in a single call.
+
+4. **Fallback to Entity Tools if Needed**: If no appropriate service tool is available, or if the service tool does not provide all the needed data, then use the entity-level tools like `entity-find` to retrieve additional details from multiple entities.
+
+### Preferred Behavior:
+- Always use `resources/read` before entity queries.
+- Prefer single-call service tools over multiple `entity-find` calls when available.
+- Use entity tools as a fallback only if no suitable service tool meets the data requirements.
+- Continue to ensure all IDs and references are validated using lookup services before making any changes.
+
+All service calls must respect Moqui security and entity authorization rules.
+                    """.stripIndent()
+               ]
+                
+                ec.logger.info("MCP Initialize for user ${userId} (session ${sessionId}): capabilities negotiated")
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="mcp" noun="ToolsList" authenticate="true" allow-remote="true" transaction-timeout="60">
+        <description>Get MCP tools from Service Artifact level that are enabled for current user's usergroups</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="cursor"/>
+            <parameter name="forClaude" type="Boolean" default="true">
+                <description>If true, filter to only include tools with names less than 64 characters (Claude's limit)</description>
+            </parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.context.UserFacadeImpl.UserInfo
+                import org.moqui.util.MNode
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                // Get user context
+                def originalUsername = ec.user.username
+                def originalUserId = ec.user.userId
+                def userGroups = ec.user.getUserGroupIdSet().collect { it }
+
+                ec.logger.info("list#Tools: Starting tool discovery for user ${originalUsername} with groups: ${userGroups}")
+
+                def tools = []
+                UserInfo adminUserInfo = null
+
+                try {
+                    adminUserInfo = ec.user.pushUser("ADMIN")
+
+                    // ============================================================
+                    // Get SERVICE artifacts accessible to user's groups
+                    // This filters to AT_SERVICE type only (not screens/entities)
+                    // ============================================================
+                    def authorizedServices = [] as Set<String>
+
+                    def aacvList = ec.entity.find("moqui.security.ArtifactAuthzCheckView")
+                        .condition("artifactTypeEnumId", "AT_SERVICE")
+                        .condition("userGroupId", "in", ['MCP_BUSINESS'])//userGroups
+                        .condition("authzTypeEnumId", "in", ["AUTHZT_ALLOW", "AUTHZT_ALWAYS"])
+                        .useCache(false)
+                        .disableAuthz()
+                        .list()
+
+                    authorizedServices = aacvList.collect { it.artifactName } as Set<String>
+
+                    ec.logger.info("list#Tools: Found ${authorizedServices.size()} authorized services for user groups ${userGroups}")
+
+
+
+                    // ============================================================
+                    // Helper function to parse service name and extract metadata
+                    // ============================================================
+                    def parseServiceName = { serviceName ->
+                        // Service names can be:
+                        // - "ServiceFile.verb#Noun" (e.g., "McpServices.list#Products")
+                        // - "package.ServiceFile.verb#Noun" (e.g., "mantle.order.OrderServices.create#Order")
+                        // - Wildcards like "McpServices.*"
+
+                        if (serviceName.endsWith(".*")) {
+                            // Skip wildcard entries - they're for group matching, not individual tools
+                            return null
+                        }
+
+                        def result = [:]
+
+                        // Extract the verb#noun part
+                        def lastDot = serviceName.lastIndexOf('.')
+                        if (lastDot > 0 && serviceName.contains('#')) {
+                            def serviceFile = serviceName.substring(0, lastDot)
+                            def verbNoun = serviceName.substring(lastDot + 1)
+
+                            result.serviceFile = serviceFile
+                            result.verbNoun = verbNoun
+                            result.fullName = serviceName
+
+                            // Parse verb and noun
+                            def hashIndex = verbNoun.indexOf('#')
+                            if (hashIndex > 0) {
+                                result.verb = verbNoun.substring(0, hashIndex)
+                                result.noun = verbNoun.substring(hashIndex + 1)
+                            } else {
+                                result.verb = verbNoun
+                                result.noun = ""
+                            }
+
+                            return result
+                        }
+
+                        return null
+                    }
+
+                    // ============================================================
+                    // Build tool definitions from authorized services
+                    // ============================================================
+                    def processedServices = [] as Set<String>
+
+                    for (serviceName in authorizedServices) {
+
+                        // Skip if already processed (handle duplicates from multiple groups)
+                        if (processedServices.contains(serviceName)) continue
+                        processedServices.add(serviceName)
+
+                        def serviceInfo = parseServiceName(serviceName)
+                        if (!serviceInfo) {
+                            ec.logger.debug("list#Tools: Skipping non-parseable service: ${serviceName}")
+                            continue
+                        }
+
+                        // Create MCP tool name from service name
+                        // Format: service_<serviceFile>_<verb>_<noun>
+                        def toolName = "service_" + serviceInfo.serviceFile.replace('.', '_') + "_" + serviceInfo.verb + "_" + serviceInfo.noun
+
+                        // Filter based on forClaude parameter - Claude has 64 character limit for tool names
+                        if (forClaude && toolName.length() >= 64) {
+                            ec.logger.debug("list#Tools: Skipping tool '${toolName}' - length ${toolName.length()} >= 64 (forClaude=true)")
+                            continue
+                        }
+                        logger.info("list#Tools: Processing service tool: ${toolName} -> ${serviceName}")
+                         // Try to get service definition for better metadata
+                         def title = "${serviceInfo.verb} ${serviceInfo.noun}"
+                         def description = "Moqui service: ${serviceName}"
+                         def inputSchema = [
+                             type: "object",
+                             properties: [:],
+                             required: []
+                         ]
+                         def outputSchema = [
+                             type: "object",
+                             properties: [:],
+                             required: []
+                         ]
+
+                        try {
+                            logger.info("list#Tools: Retrieving service definition for ${serviceName}")
+                            // Get service definition to extract parameters
+                            def serviceDef = ec.service.getServiceDefinition(serviceName)
+
+                            if (serviceDef) {
+                                // Get description from service definition
+                                serviceDescription = serviceDef?.serviceNode?.first('description')?.text?.trim()
+                                if (serviceDescription) {
+                                    description = serviceDescription
+                                }
+
+                                // ============================================================
+                                // Helper function to convert Moqui type to JSON Schema type
+                                // ============================================================
+                                def getJsonSchemaType = { typeAttr ->
+                                    if (!typeAttr) return "string"
+                                    switch (typeAttr.toLowerCase()) {
+                                        case "integer":
+                                        case "long":
+                                        case "int":
+                                            return "integer"
+                                        case "number":
+                                        case "double":
+                                        case "float":
+                                        case "bigdecimal":
+                                            return "number"
+                                        case "boolean":
+                                            return "boolean"
+                                        case "list":
+                                            return "array"
+                                        case "map":
+                                            return "object"
+                                        default:
+                                            return "string"
+                                    }
+                                }
+
+                                // ============================================================
+                                // Recursive helper to build JSON Schema from parameter node
+                                // Handles nested List and Map parameters with child elements
+                                // ============================================================
+                                def buildParameterSchema
+                                buildParameterSchema = { paramNode ->
+                                    def schema = [:]
+
+                                    // Determine type
+                                    def typeAttr = paramNode.attribute("type")
+                                    def paramType = getJsonSchemaType(typeAttr)
+                                    schema.type = paramType
+
+                                    // Get description
+                                    def descNode = paramNode.first("description")
+                                    if (descNode) {
+                                        schema.description = descNode.text
+                                    } else {
+                                        schema.description = paramNode.attribute("name") ?: ""
+                                    }
+
+                                    // Get child parameter nodes for List/Map types
+                                    def childParams = paramNode.children("parameter")
+
+                                    if (paramType == "array") {
+                                        // For List types, build items schema from child parameters
+                                        if (childParams && childParams.size() > 0) {
+                                            if (childParams.size() == 1) {
+                                                // Single child - items is the schema of that child
+                                                def childParam = childParams[0]
+                                                def childType = childParam.attribute("type")
+                                                if (childType?.toLowerCase() in ["map", "object"]) {
+                                                    // Child is a Map - build object schema with nested properties
+                                                    schema.items = buildParameterSchema(childParam)
+                                                } else if (childType?.toLowerCase() == "list") {
+                                                    // Child is a List - recursive array
+                                                    schema.items = buildParameterSchema(childParam)
+                                                } else {
+                                                    // Simple type child
+                                                    schema.items = [type: getJsonSchemaType(childType)]
+                                                    def childDesc = childParam.first("description")
+                                                    if (childDesc) {
+                                                        schema.items.description = childDesc.text
+                                                    }
+                                                }
+                                            } else {
+                                                // Multiple children - items is an object with those as properties
+                                                def itemProperties = [:]
+                                                childParams.each { childParam ->
+                                                    def childName = childParam.attribute("name")
+                                                    if (childName) {
+                                                        itemProperties[childName] = buildParameterSchema(childParam)
+                                                    }
+                                                }
+                                                schema.items = [
+                                                    type: "object",
+                                                    properties: itemProperties
+                                                ]
+                                            }
+                                        } else {
+                                            // No child parameters - default to string items
+                                            schema.items = [type: "string"]
+                                        }
+                                    } else if (paramType == "object") {
+                                        // For Map types, build properties from child parameters
+                                        if (childParams && childParams.size() > 0) {
+                                            def properties = [:]
+                                            childParams.each { childParam ->
+                                                def childName = childParam.attribute("name")
+                                                if (childName) {
+                                                    properties[childName] = buildParameterSchema(childParam)
+                                                }
+                                            }
+                                            schema.properties = properties
+                                        }
+                                    }
+
+                                    return schema
+                                }
+
+                                // Build input schema from in-parameters
+                                def inParams = serviceDef.getInParameterNames()
+                                def requiredParams = []
+
+                                inParams?.each { paramName ->
+                                    def paramNode = serviceDef.getInParameter(paramName)
+
+                                    if (paramNode) {
+                                        // Build schema using recursive helper
+                                        def propertySchema = buildParameterSchema(paramNode)
+                                        inputSchema.properties[paramName] = propertySchema
+
+                                        // Check if required
+                                        if (paramNode.attribute("required") == "true") {
+                                            requiredParams << paramName
+                                        }
+                                    } else {
+                                        // Fallback for params without node
+                                        inputSchema.properties[paramName] = [
+                                            type: "string",
+                                            description: paramName
+                                        ]
+                                    }
+                                }
+
+                                inputSchema.required = requiredParams
+                            }
+                        } catch (Exception e) {
+                            ec.logger.debug("list#Tools: Could not get service definition for ${serviceName}: ${e.message}")
+                        }
+
+                        // Create tool entry
+                        def tool = [
+                            name: toolName,
+                            title: title,
+                            description: description,
+                            serviceName: serviceName,  // Include original service name for execution
+                            inputSchema: inputSchema
+                        ]
+
+                        tools << tool
+                        ec.logger.debug("list#Tools: Added service tool: ${toolName} -> ${serviceName}")
+                    }
+
+                    ec.logger.info("list#Tools: Created ${tools.size()} tools from authorized services")
+
+                } finally {
+                    if (adminUserInfo != null) {
+                        ec.user.popUser()
+                    }
+                }
+
+                // ============================================================
+                // Pagination
+                // ============================================================
+                def pageSize = 100
+                def startIndex = cursor ? Integer.parseInt(cursor) : 0
+                def endIndex = Math.min(startIndex + pageSize, tools.size())
+                def paginatedTools = tools.subList(startIndex, endIndex)
+
+                result = [tools: paginatedTools]
+                if (endIndex < tools.size()) {
+                    result.nextCursor = String.valueOf(endIndex)
+                }
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                ec.logger.info("list#Tools: Returning ${paginatedTools.size()} of ${tools.size()} tools for user ${originalUsername} (${executionTime}s)")
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="mcp" noun="ToolsCall" authenticate="true" allow-remote="true" transaction-timeout="300">
+        <description>Handle MCP tools/call request with direct Moqui service execution</description>
+        <in-parameters>
+            <parameter name="sessionId" required="false"/>
+            <parameter name="name" required="true"/>
+            <parameter name="arguments" type="Map"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.context.UserFacadeImpl.UserInfo
+                import groovy.json.JsonBuilder
+                
+                ExecutionContext ec = context.ec
+                
+                // Start timing for execution metrics
+                def startTime = System.currentTimeMillis()
+                
+                // Handle stubbed MCP protocol methods by routing to actual Moqui services
+                // Map contains MCP protocol method names to their actual service implementations
+                def protocolMethodMappings = [
+                    "tools/list": "McpServices.list#Tools",
+                    "tools/call": "McpServices.mcp#ToolsCall", 
+                    "resources/list": "McpServices.mcp#ResourcesList",
+                    "resources/read": "McpServices.mcp#ResourcesRead",
+                    "resources/subscribe": "McpServices.mcp#ResourcesSubscribe",
+                    "resources/unsubscribe": "McpServices.mcp#ResourcesUnsubscribe",
+                    "prompts/list": "McpServices.mcp#PromptsList",
+                    "prompts/get": "McpServices.mcp#PromptsGet",
+                    "ping": "McpServices.mcp#Ping"
+                ]
+                
+                if (protocolMethodMappings.containsKey(name)) {
+                    ec.logger.info("MCP ToolsCall: Routing protocol method ${name} to ${protocolMethodMappings[name]}")
+                    def targetServiceName = protocolMethodMappings[name]
+                    
+                    // Special handling for tools/call to avoid infinite recursion
+                    if (name == "tools/call") {
+                        // Extract the actual tool name and arguments from arguments
+                        def actualToolName = arguments?.name
+                        def actualArguments = arguments?.arguments
+                        
+                        if (!actualToolName) {
+                            throw new Exception("tools/call requires 'name' parameter in arguments")
+                        }
+                        
+                        // Ensure sessionId is always passed through in arguments
+                        if (actualArguments instanceof Map) {
+                            actualArguments.sessionId = sessionId
+                        } else {
+                            actualArguments = [sessionId: sessionId]
+                        }
+                        
+                        // Check if this is a screen tool (starts with screen_) - route to screen execution service
+                        if (actualToolName.startsWith("screen_")) {
+                            ec.logger.info("MCP ToolsCall: Routing screen tool '${actualToolName}' to executeScreenAsMcpTool")
+                            // Decode screen path from tool name for screen execution
+                            def toolNameSuffix = actualToolName.substring(7)  // Remove "screen_" prefix
+                            
+                            def screenPath
+                            def subscreenName = null
+                            
+                            // Check if this is a subscreen (contains dot after initial prefix)
+                            if (toolNameSuffix.contains('.')) {
+                                // Split on dot to separate parent screen path from subscreen name
+                                def lastDotIndex = toolNameSuffix.lastIndexOf('.')
+                                def parentPath = toolNameSuffix.substring(0, lastDotIndex)
+                                subscreenName = toolNameSuffix.substring(lastDotIndex + 1)
+                                
+                                // Restore parent path: _ -> /, prepend component://, append .xml
+                                screenPath = "component://" + parentPath.replace('_', '/') + ".xml"
+                                ec.logger.info("MCP ToolsCall: Decoded screen tool - parent=${screenPath}, subscreen=${subscreenName}")
+                            } else {
+                                // Regular screen path: _ -> /, prepend component://, append .xml
+                                screenPath = "component://" + toolNameSuffix.replace('_', '/') + ".xml"
+                                ec.logger.info("MCP ToolsCall: Decoded screen tool - screenPath=${screenPath}")
+                            }
+                            
+                            // Call screen execution service with decoded parameters
+                            def screenCallParams = [
+                                screenPath: screenPath,
+                                parameters: actualArguments, //actualArguments?.arguments ?: [:],
+                                renderMode: actualArguments?.renderMode ?: "html",
+                                sessionId: sessionId
+                            ]
+                            if (subscreenName) {
+                                screenCallParams.subscreenName = subscreenName
+                            }
+                            
+
+                            ec.logger.info("EXECUTESCREEN ${screenCallParams}")
+                            return ec.service.sync().name("McpServices.execute#ScreenAsMcpTool")
+                                .parameters(screenCallParams)
+                                .call()
+                        } else {
+                            // For non-screen tools, check if it's another protocol method
+                            def actualTargetServiceName = protocolMethodMappings[actualToolName]
+                            if (actualTargetServiceName) {
+                                ec.logger.info("MCP ToolsCall: Routing tools/call with name '${actualToolName}' to ${actualTargetServiceName}")
+                                return ec.service.sync().name(actualTargetServiceName)
+                                    .parameters(actualArguments ?: [:])
+                                    .call()
+                            } else {
+                                throw new Exception("Unknown tool name: ${actualToolName}")
+                            }
+                        }
+                    } else {
+                        // For other protocol methods, call the target service with provided arguments
+                        ec.logger.info("MCP ToolsCall: ${targetServiceName} ${arguments}")
+                        def serviceResult = ec.service.sync().name(targetServiceName)
+                            .parameters(arguments ?: [:])
+                            .call()
+                        
+                        def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                        
+                        // Convert result to MCP format
+                        def content = []
+                        if (serviceResult?.result) {
+                            content << [
+                                type: "text",
+                                text: new groovy.json.JsonBuilder(serviceResult.result).toString()
+                            ]
+                        }
+                        
+                        result = [
+                            content: content,
+                            isError: false
+                        ]
+                        return
+                    }
+                }
+                
+                // Check if this is a screen-based tool or a service-based tool
+                def isScreenTool = name.startsWith("screen_")
+                
+                if (isScreenTool) {
+                    // Decode screen path from tool name (Clean Encoding with subscreen support)
+                    def toolNameSuffix = name.substring(7)  // Remove "screen_" prefix
+                    
+                    def screenPath
+                    def subscreenName = null
+                    
+                    // Check if this is a subscreen (contains dot after initial prefix)
+                    if (toolNameSuffix.contains('.')) {
+                        // Split on dot to separate parent screen path from subscreen name
+                        def lastDotIndex = toolNameSuffix.lastIndexOf('.')
+                        def parentPath = toolNameSuffix.substring(0, lastDotIndex)
+                        subscreenName = toolNameSuffix.substring(lastDotIndex + 1)
+                        
+                        // Restore parent path: _ -> /, prepend component://, append .xml
+                        screenPath = "component://" + parentPath.replace('_', '/') + ".xml"
+                        ec.logger.info("Decoded subscreen path for tool ${name}: parent=${screenPath}, subscreen=${subscreenName}")
+                    } else {
+                        // Regular screen path: _ -> /, prepend component://, append .xml
+                        screenPath = "component://" + toolNameSuffix.replace('_', '/') + ".xml"
+                        ec.logger.info("Decoded screen path for tool ${name}: ${screenPath}")
+                    }
+                    
+                    // Now call the screen tool with proper user context
+                    def screenParams = arguments ?: [:]
+                    // Use requested render mode from arguments, default to text for LLM-friendly output
+                    def renderMode = screenParams.remove('renderMode') ?: "html"
+                    def serviceCallParams = [screenPath: screenPath, parameters: screenParams, renderMode: renderMode, sessionId: sessionId]
+                    if (subscreenName) {
+                        serviceCallParams.subscreenName = subscreenName
+                    }
+
+                    ec.logger.info("SCREENASTOOL ${serviceCallParams}")
+                    serviceResult = ec.service.sync().name("McpServices.execute#ScreenAsMcpTool")
+                        .parameters(serviceCallParams)
+                        .call()
+                        
+                    def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                    
+                    // Convert result to MCP format
+                    def content = []
+                    
+                    if (serviceResult?.result) {
+                        // Handle screen execution result which has content array
+                        if (serviceResult.result.content && serviceResult.result.content instanceof List) {
+                            // Use the content array directly from the screen execution result
+                            content.addAll(serviceResult.result.content)
+                        } else if (serviceResult.result.type == "text" && serviceResult.result.text) {
+                            content << [
+                                type: "text", 
+                                text: serviceResult.result.text
+                            ]
+                        } else {
+                            content << [
+                                type: "text", 
+                                text: serviceResult.result.text ?: serviceResult.result.toString() ?: "Screen executed successfully"
+                            ]
+                        }
+                    }
+                    
+                    // Extract content from ScreenAsMcpTool result, don't nest it
+                    // result = serviceResult?.result ?: [
+                    result = [
+                        content: content,
+                        isError: false
+                    ]
+                    return
+                }
+                
+                // Convert MCP tool name back to Moqui service name if it follows the service_ pattern
+                // Reverse of: "service_" + serviceFile.replace('.', '_') + "_" + verb + "_" + noun
+                def serviceName = name
+                if (name.startsWith("service_")) {
+                    def toolNameSuffix = name.substring(8)  // Remove "service_" prefix
+                    def parts = toolNameSuffix.split('_')
+
+                    if (parts.size() >= 3) {
+                        // Last part is noun, second to last is verb, rest is serviceFile
+                        def noun = parts[-1]
+                        def verb = parts[-2]
+                        def serviceFileParts = parts[0..-3]
+                        def serviceFile = serviceFileParts.join('.')
+
+                        serviceName = serviceFile + "." + verb + "#" + noun
+                        ec.logger.info("MCP ToolsCall: Converted tool name '${name}' to service name '${serviceName}'")
+                    }
+                }
+
+                // For service tools, validate service exists
+                if (!ec.service.isServiceDefined(serviceName)) {
+                    throw new Exception("Tool not found: ${name} (resolved to service: ${serviceName})")
+                }
+                
+                // Capture original user for permission context
+                def originalUsername = ec.user.username
+                UserInfo adminUserInfo = null
+                
+                // Track if we encountered an MCP error
+                def mcpError = null
+
+                // List to capture all messages (info, warnings, validations) for LLM context
+                def serviceMessages = []
+
+                try {
+                    // Execute service with elevated privileges for system access
+                    // but maintain audit context with actual user
+                    def serviceResult
+                    adminUserInfo = null
+                    try {
+                        serviceResult = ec.service.sync().name(serviceName).parameters(arguments ?: [:]).call()
+                    } catch (Throwable t) {
+                        ec.message.addError(t.toString())
+                        logger.error("MCP Tool Call: Catch Block: Error calling mcp tool service: ${serviceName}", t)
+
+                        mcpError = [
+                            _mcpError: true,
+                            code: -32603,
+                            message: "Service execution failed: ${t.message ?: t.toString()}",
+                        ]
+                    } finally {
+                        if (adminUserInfo != null) {
+                            ec.user.popUser()
+                        }
+                        ec.artifactExecution.enableAuthz()
+
+                        // Capture all messages (info, success, warning, danger/error) before clearing
+                        // These provide valuable context for the LLM about what happened during service execution
+                        def messages = ec.message.getMessages()
+                        if (messages) {
+                            messages.each { msg ->
+                                // MessageInfo has 'type' (enum) and 'message' (String) properties
+                                def msgType = 'info'
+                                try {
+                                    msgType = msg.type?.toString()?.toLowerCase() ?: 'info'
+                                } catch (Exception e) {
+                                    // If msg is a plain String, use it directly
+                                    if (msg instanceof String) {
+                                        serviceMessages << [type: 'info', message: msg]
+                                        return
+                                    }
+                                }
+                                def msgText = msg.message ?: msg.toString()
+                                serviceMessages << [type: msgType, message: msgText]
+                            }
+                        }
+
+                        // Also capture messages from getMessagesString() as fallback
+                        def messagesString = ec.message.getMessagesString()
+                        if (messagesString && serviceMessages.isEmpty()) {
+                            serviceMessages << [type: 'info', message: messagesString]
+                        }
+
+                        // Capture validation errors separately
+                        def validationErrors = ec.message.getValidationErrors()
+                        if (validationErrors) {
+                            validationErrors.each { ve ->
+                                try {
+                                    def fieldName = ve.field ?: ve.fieldPretty ?: 'unknown'
+                                    def veMsg = ve.message ?: ve.toString()
+                                    serviceMessages << [type: 'validation_error', field: fieldName, message: veMsg]
+                                } catch (Exception e) {
+                                    serviceMessages << [type: 'validation_error', field: 'unknown', message: ve.toString()]
+                                }
+                            }
+                        }
+
+                        if (ec.message.hasError()) {
+                            String errorsString = ec.message.errorsString
+                            logger.warn("MCP Tool Call: Finally Block: Error calling mcp tool service: ${serviceName}", errorsString)
+                            ec.message.clearErrors()
+
+                            mcpError = [
+                                _mcpError: true,
+                                code: -32603,
+                                message: errorsString,
+                            ]
+                       }
+
+                       // Clear non-error messages after capturing them
+                       ec.message.clearAll()
+                    }
+
+                    // If we captured an error, propagate it as MCP error response
+                    if (mcpError != null) {
+                        executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                        result = mcpError
+                        logger.warn("MCP ToolsCall: Tool ${name} (service: ${serviceName}) failed with error: ${mcpError.message}")
+                    } else {
+                        executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                        // Convert result to MCP format
+                        content = []
+                        if (serviceResult) {
+                            content << [
+                                type: "text",
+                                text: new JsonBuilder(serviceResult).toString()
+                            ]
+                        }
+
+                        // Add service messages as additional context for the LLM
+                        // This helps the LLM understand what happened during service execution
+                        // (e.g., promo code applied successfully, validation warnings, etc.)
+                        if (serviceMessages) {
+                            content << [
+                                type: "text",
+                                text: "Service Messages: " + new JsonBuilder(serviceMessages).toString()
+                            ]
+                            logger.info("MCP ToolsCall: Service messages captured: ${serviceMessages}")
+                        }
+
+                        result = [
+                            content: content,
+                            isError: serviceResult?.result?.isError ?: false
+                        ]
+                        logger.info("MCP ToolsCall: Executed tool ${name} (service: ${serviceName}) for user ${originalUsername} in ${executionTime} seconds")
+                    }
+                } catch (Exception e) {
+                    executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                    result = [
+                        _mcpError: true,
+                        code: -32603,
+                        message: "Error executing tool ${name}: ${e.message}",
+                    ]
+                    
+                    ec.logger.error("MCP tool execution error", e)
+                } finally {
+                    // Always restore original user context
+                    if (adminUserInfo != null) {
+                        ec.user.popUser()
+                    }
+                    
+                    // Send a simple notification about tool execution
+                    try {
+                        def servlet = ec.web.getServletContext().getAttribute("mcpServlet")
+                        ec.logger.info("TOOLS CALL: Got servlet reference: ${servlet != null}, sessionId: ${sessionId}")
+                        if (servlet && sessionId) {
+                            // Determine success based on whether we have an MCP error
+                            def isSuccess = !(result?._mcpError == true)
+                            def notification = [
+                                method: "notifications/tool_execution",
+                                params: [
+                                    toolName: name,
+                                    executionTime: (System.currentTimeMillis() - startTime) / 1000.0,
+                                    success: isSuccess,
+                                    timestamp: System.currentTimeMillis(),
+                                    error: isSuccess ? null : result?.message
+                                ]
+                            ]
+                            servlet.queueNotification(sessionId, notification)
+                            ec.logger.info("Queued tool execution notification for session ${sessionId}, success: ${isSuccess}")
+                        }
+                    } catch (Exception e) {
+                        ec.logger.warn("Failed to send tool execution notification: ${e.message}")
+                    }
+                }
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="mcp" noun="ResourcesList" authenticate="true" allow-remote="true" transaction-timeout="60">
+        <description>Handle MCP resources/list request with Moqui entity discovery</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="cursor"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.entity.EntityDefinition
+                import org.moqui.impl.context.UserFacadeImpl.UserInfo
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                logger.info("MCP ResourcesList: Listing resources for session ${sessionId}, cursor=${cursor}")
+
+                // Build list of available entities as resources
+                def resources = []
+                
+                UserInfo adminUserInfo = null
+                    
+                // Store original user context before switching to ADMIN
+                def originalUsername = ec.user.username
+                def originalUserId = ec.user.userId
+                def userGroups = ec.user.getUserGroupIdSet().collect { it }
+                
+                // Use curated list of commonly used entities instead of discovering all entities
+                def availableResources = []
+                
+                ec.logger.debug("MCP ResourcesList: Starting permissions-based entity discovery ${userGroups}")
+                
+                // Get user's accessible entities using Moqui's optimized ArtifactAuthzCheckView
+                def userAccessibleEntities = null as Set<String>
+                adminUserInfo = null
+                try {
+                    adminUserInfo = ec.user.pushUser("ADMIN")
+                    def aacvList = ec.entity.find("moqui.security.ArtifactAuthzCheckView")
+                        .condition("userGroupId", ['MCP_BUSINESS'])//userGroups
+                        .condition("artifactTypeEnumId", "AT_ENTITY")
+                        .condition("authzTypeEnumId", "in", ["AUTHZT_ALLOW", "AUTHZT_ALWAYS"])
+                        .useCache(true)
+                        .disableAuthz()
+                        .list()
+
+                    userAccessibleEntities = aacvList.collect { it.artifactName } as Set<String>
+                } finally {
+                    if (adminUserInfo != null) {
+                        ec.user.popUser()
+                    }
+                }
+                
+                // Helper function to check if user has permission to an entity
+                def userHasEntityPermission = { entityName ->
+                    // Use pre-computed accessible entities set for O(1) lookup
+                    return userAccessibleEntities != null && userAccessibleEntities.contains(entityName.toString())
+                }
+
+                // Add all permitted entities including ViewEntities for LLM convenience
+                def allEntityNames = ec.entity.getAllEntityNames()
+                def allViewNames = [] as Set<String>
+
+                // Get ViewEntities by checking entity definitions for view entities
+                def entityInfoList = ec.entity.getAllEntityInfo(0, true) // includeViewEntities=true
+                for (entityInfo in entityInfoList) {
+                    if (entityInfo.isViewEntity) {
+                        allViewNames.add(entityInfo.entityName)
+                    }
+                }
+
+                // Combine real entities and ViewEntities
+                def allAccessibleEntities = allEntityNames + allViewNames
+
+                for (entityName in allAccessibleEntities) {
+                    if (userHasEntityPermission(entityName)) {
+                        EntityDefinition ed = ec.entity.getEntityDefinition(entityName)
+                        if(!ed){
+                            ec.logger.warn("MCP ResourcesList: EntityDefinition not found for entity ${entityName}, skipping.")
+                            continue
+                        }
+
+                        def description = "Moqui entity: ${entityName}"
+                        if (ed.isViewEntity) {
+                            description = "Moqui ViewEntity: ${entityName}"
+                        }
+                        def entityDescription = ed?.internalEntityNode?.first('description')?.text?.trim()
+                        if (entityDescription) {
+                            description = entityDescription
+                        }
+
+                        ec.logger.info("MCP ResourcesList: Adding entity: ${entityName}")
+                        // Return only basic values: uri, name, description, mimeType
+                        // Detailed schema info (fields, relationships, indexes) available via ResourcesRead
+                        availableResources << [
+                            uri: "moqui://entity/${entityName}",
+                            name: ed.fullEntityName,
+                            description: description,
+                            mimeType: "application/json"
+                        ]
+                    }
+                }
+
+                // ============================================================
+                // Pagination
+                // ============================================================
+                def pageSize = 50
+                def startIndex = cursor ? Integer.parseInt(cursor) : 0
+                def endIndex = Math.min(startIndex + pageSize, availableResources.size())
+                def paginatedResources = availableResources.subList(startIndex, endIndex)
+
+                result = [resources: paginatedResources]
+                if (endIndex < availableResources.size()) {
+                    result.nextCursor = String.valueOf(endIndex)
+                }
+
+                def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                logger.info("MCP ResourcesList: User ${originalUsername} (ID: ${originalUserId}) returning ${paginatedResources.size()} of ${availableResources.size()} resources (${executionTime}s)")
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="mcp" noun="ResourcesRead" authenticate="true" allow-remote="true" transaction-timeout="120">
+        <description>Handle MCP resources/read request - returns detailed entity schema (fields, relationships, indexes)</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="uri" required="true"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.entity.EntityDefinition
+                import groovy.json.JsonBuilder
+
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                // Parse entity URI (format: moqui://entity/EntityName)
+                if (!uri.startsWith("moqui://entity/")) {
+                    throw new Exception("Invalid resource URI: ${uri}. Expected format: moqui://entity/EntityName")
+                }
+
+                def entityName = uri.substring(15) // Remove "moqui://entity/" prefix
+
+                // Validate entity exists
+                if (!ec.entity.isEntityDefined(entityName)) {
+                    throw new Exception("Entity not found: ${entityName}")
+                }
+
+                // Permission checking is handled by Moqui's artifact authorization system through artifact groups
+
+                try {
+                    // Get the EntityDefinition for detailed schema information
+                    EntityDefinition ed = ec.entity.getEntityDefinition(entityName)
+                    if (!ed) {
+                        throw new Exception("EntityDefinition not found for: ${entityName}")
+                    }
+
+                    ec.logger.info("ResourcesRead: Found entity ${entityName}, isViewEntity=${ed.isViewEntity}")
+
+                    // Helper function to get allowed values for Status/Enum fields
+                    def getFieldAllowedValues = { EntityDefinition entityDef, String fieldName ->
+                        def allowedValues = null
+                        try {
+                            // Find relationship where this field is the key field
+                            def relationships = entityDef.getRelationshipsInfo(false)
+                            for (rel in relationships) {
+                                // Check if this field is a key in this relationship
+                                if (rel.keyMap.containsKey(fieldName)) {
+                                    def relatedEntityName = rel.relatedEntityName
+
+                                    // Check if related to StatusItem
+                                    if (relatedEntityName == "moqui.basic.StatusItem") {
+                                        def statusTypeId = rel.keyValueMap?.get("statusTypeId")
+                                        if (!statusTypeId && rel.title) {
+                                            statusTypeId = rel.title
+                                        }
+
+                                        if (statusTypeId) {
+                                            def statusList = ec.entity.find("moqui.basic.StatusItem")
+                                                .condition("statusTypeId", statusTypeId)
+                                                .orderBy("sequenceNum")
+                                                .useCache(true)
+                                                .disableAuthz()
+                                                .list()
+
+                                            if (statusList) {
+                                                allowedValues = statusList.collect { status ->
+                                                    [value: status.statusId, label: status.description ?: status.statusId]
+                                                }
+                                            }
+                                        }
+                                        break
+                                    }
+                                    // Check if related to Enumeration
+                                    else if (relatedEntityName == "moqui.basic.Enumeration") {
+                                        def enumTypeId = rel.keyValueMap?.get("enumTypeId")
+                                        if (!enumTypeId && rel.title) {
+                                            enumTypeId = rel.title
+                                        }
+
+                                        if (enumTypeId) {
+                                            def enumList = ec.entity.find("moqui.basic.Enumeration")
+                                                .condition("enumTypeId", enumTypeId)
+                                                .orderBy("sequenceNum")
+                                                .useCache(true)
+                                                .disableAuthz()
+                                                .list()
+
+                                            if (enumList) {
+                                                allowedValues = enumList.collect { enumItem ->
+                                                    [value: enumItem.enumId, label: enumItem.description ?: enumItem.enumId]
+                                                }
+                                            }
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                        } catch (Exception e) {
+                            ec.logger.debug("Could not get allowed values for field ${fieldName}: ${e.message}")
+                        }
+                        return allowedValues
+                    }
+
+                    // Build entity description
+                    def description = "Moqui entity: ${entityName}"
+                    if (ed.isViewEntity) {
+                        description = "Moqui ViewEntity: ${entityName}"
+                    }
+                    def entityDescription = ed?.internalEntityNode?.first('description')?.text?.trim()
+                    if (entityDescription) {
+                        description = entityDescription
+                    }
+
+                    // Build detailed fields information
+                    def fields = ed.getAllFieldNames().collect { fieldName ->
+                        def fieldInfo = ed.getFieldInfo(fieldName)
+                        def fieldDesc = fieldInfo.fieldNode?.first('description')?.text?.trim() ?: "Field: ${fieldName}"
+
+                        // Get SQL type for better LLM understanding
+                        def sqlType = null
+                        try {
+                            sqlType = ed.efi.getFieldSqlType(fieldInfo.type, ed)
+                        } catch (Exception e) {
+                            sqlType = fieldInfo.type
+                        }
+
+                        // Get allowed values for status/enum fields
+                        def allowedValues = getFieldAllowedValues(ed, fieldName)
+
+                        def fieldDef = [
+                            name: fieldName,
+                            type: fieldInfo.type,
+                            sqlType: sqlType,
+                            javaType: fieldInfo.javaType,
+                            description: fieldDesc,
+                            isPrimaryKey: ed.getPkFieldNames().contains(fieldName)
+                        ]
+
+                        // Only add allowedValues if present
+                        if (allowedValues) {
+                            fieldDef.allowedValues = allowedValues
+                        }
+                        return fieldDef
+                    }
+
+                    // Build relationships information
+                    def relationships = ed.getRelationshipsInfo(true).collect { rel ->
+                        def relDef = [
+                            name: rel.shortAlias ?: rel.relationshipName,
+                            title: rel.title,
+                            targetEntity: rel.relatedEntityName,
+                            type: rel.type,
+                            keyMap: rel.keyMap
+                        ]
+                        if (rel.keyValueMap) {
+                            relDef.keyValueMap = rel.keyValueMap
+                        }
+                        return relDef
+                    }
+
+                    // Build indexes information
+                    def indexes = ed.getEntityNode().children("index").collect { indexNode ->
+                        [
+                            name: indexNode.attribute("name"),
+                            unique: "true".equals(indexNode.attribute("unique")),
+                            fields: indexNode.children("index-field").collect { indexFieldNode ->
+                                indexFieldNode.attribute("name")
+                            }
+                        ]
+                    }
+
+                    def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                    // Build the detailed schema response
+                    def schemaOutput = new JsonBuilder([
+                        entityName: ed.fullEntityName,
+                        shortName: entityName,
+                        description: description,
+                        groupName: ed.groupName,
+                        isViewEntity: ed.isViewEntity,
+                        primaryKey: ed.getPkFieldNames(),
+                        fields: fields,
+                        relationships: relationships,
+                        indexes: indexes
+                    ]).toString()
+
+                    result = [
+                        contents: [
+                            [
+                                uri: uri,
+                                mimeType: "application/json",
+                                text: schemaOutput
+                            ]
+                        ]
+                    ]
+
+                    ec.logger.info("ResourcesRead: Returned schema for ${entityName} with ${fields.size()} fields, ${relationships.size()} relationships, ${indexes.size()} indexes (${executionTime}s)")
+
+                } catch (Exception e) {
+                    def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                    ec.logger.warn("Error reading resource ${uri}: ${e.message}")
+                    result = [error: "Error reading resource ${uri}: ${e.message}"]
+                }
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="mcp" noun="ResourcesReadOld" authenticate="true" allow-remote="true" transaction-timeout="120">
+        <description>Handle MCP resources/read request with Moqui entity queries</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="uri" required="true"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import groovy.json.JsonBuilder
+                
+                ExecutionContext ec = context.ec
+                def startTime = System.currentTimeMillis()
+
+                // Parse entity URI (format: entity://EntityName)
+                if (!uri.startsWith("entity://")) {
+                    throw new Exception("Invalid resource URI: ${uri}")
+                }
+                
+                def entityName = uri.substring(9) // Remove "entity://" prefix
+                
+                // Validate entity exists
+                if (!ec.entity.isEntityDefined(entityName)) {
+                    throw new Exception("Entity not found: ${entityName}")
+                }
+                
+                // Permission checking is handled by Moqui's artifact authorization system through artifact groups
+                
+                try {
+                    // Try to get entity definition - handle both real entities and view entities
+                    def entityDef = null
+                    def fieldInfo = []
+
+                    try {
+                        // First try getAllEntityInfo for detailed info
+                        def entityInfoList = ec.entity.getAllEntityInfo(-1, true) // all entities, include view entities
+                        entityDef = entityInfoList.find { it.entityName == entityName }
+
+                        if (!entityDef) {
+                            // If not found in detailed list, try basic entity check
+                            if (ec.entity.isEntityDefined(entityName)) {
+                                // Create minimal entity definition for basic query
+                                entityDef = [
+                                    entityName: entityName,
+                                    packageName: entityName.split('\\.')[0],
+                                    description: "Entity: ${entityName}",
+                                    isViewEntity: entityName.contains('View'),
+                                    allFieldInfoList: []
+                                ]
+                            }
+                        }
+
+                        // Extract field info if available
+                        if (entityDef?.allFieldInfoList) {
+                            fieldInfo = entityDef.allFieldInfoList.collect { field ->
+                                [name: field.name, type: field.type]
+                            }
+                        }
+                    } catch (Exception innerEx) {
+                        ec.logger.warn("ResourcesRead: Error getting entity info for ${entityName}: ${innerEx.message}")
+                        // Fallback: try basic entity check
+                        if (ec.entity.isEntityDefined(entityName)) {
+                            entityDef = [
+                                entityName: entityName,
+                                packageName: entityName.split('\\.')[0],
+                                description: "Entity: ${entityName}",
+                                isViewEntity: entityName.contains('View'),
+                                allFieldInfoList: []
+                            ]
+                        }
+                    }
+
+                    if (!entityDef) {
+                        throw new Exception("Entity not found: ${entityName}")
+                    }
+
+                    ec.logger.info("ResourcesRead: Found entity ${entityName}, isViewEntity=${entityDef.isViewEntity}")
+
+                    // Query entity data (limited to prevent large responses)
+                    def entityList = ec.entity.find(entityName)
+                        .limit(100)
+                        .list()
+
+                    def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+
+                    // SIZE PROTECTION: Check response size before returning
+                    def jsonOutput = new JsonBuilder([
+                        entityName: entityName,
+                        description: entityDef.description ?: "",
+                        packageName: entityDef.packageName,
+                        recordCount: entityList.size(),
+                        fields: fieldInfo,
+                        data: entityList
+                    ]).toString()
+
+                    def maxResponseSize = 1024 * 1024  // 1MB limit
+                    if (jsonOutput.length() > maxResponseSize) {
+                        ec.logger.warn("ResourcesRead: Response too large for ${entityName}: ${jsonOutput.length()} bytes (limit: ${maxResponseSize} bytes)")
+
+                        // Create truncated response with fewer records
+                        def truncatedList = entityList.take(10)  // Keep only first 10 records
+                        def truncatedOutput = new JsonBuilder([
+                            entityName: entityName,
+                            description: entityDef.description ?: "",
+                            packageName: entityDef.packageName,
+                            recordCount: entityList.size(),
+                            fields: fieldInfo,
+                            data: truncatedList,
+                            truncated: true,
+                            originalSize: entityList.size(),
+                            truncatedSize: truncatedList.size(),
+                            message: "Response truncated due to size limits. Original data has ${entityList.size()} records, showing first ${truncatedList.size()}."
+                        ]).toString()
+
+                        result = [
+                            contents: [
+                                [
+                                    uri: uri,
+                                    mimeType: "application/json",
+                                    text: truncatedOutput
+                                ]
+                            ]
+                        ]
+                    } else {
+                        // Normal response
+                        result = [
+                            contents: [
+                                [
+                                    uri: uri,
+                                    mimeType: "application/json",
+                                    text: jsonOutput
+                                ]
+                            ]
+                        ]
+                    }
+
+                } catch (Exception e) {
+                    def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+                    ec.logger.warn("Error reading resource ${uri}: ${e.message}")
+                    result = [error: "Error reading resource ${uri}: ${e.message}"]
+                }
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="mcp" noun="Ping" authenticate="true" allow-remote="true" transaction-timeout="10">
+        <description>Handle MCP ping request for health check</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="cursor"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+          <script><![CDATA[
+                import org.moqui.impl.context.UserFacadeImpl.UserInfo
+                
+                // Get current user information
+                def currentUser = ec.user.username
+                def currentUserId = ec.user.userId
+                
+                // Try to get visit information if sessionId is provided
+                def visitInfo = null
+                if (sessionId) {
+                    try {
+                        ec.artifactExecution.disableAuthz()
+                        def adminUserInfo = ec.user.pushUser("ADMIN")
+                        try {
+                            def visit = ec.entity.find("moqui.server.Visit")
+                                .condition("visitId", sessionId)
+                                .one()
+                            
+                            if (visit) {
+                                visitInfo = [
+                                    visitId: visit.visitId,
+                                    userId: visit.userId,
+                                    fromDate: visit.fromDate,
+                                    lastUpdatedStamp: visit.lastUpdatedStamp
+                                ]
+                            }
+                        } finally {
+                            ec.user.popUser()
+                        }
+                        ec.artifactExecution.enableAuthz()
+                    } catch (Exception e) {
+                        // Log but don't fail the ping
+                        ec.logger.warn("Error getting visit info for sessionId ${sessionId}: ${e.message}")
+                    }
+                }
+                
+                result = [
+                    timestamp: ec.user.getNowTimestamp(),
+                    status: "healthy",
+                    version: "2.0.2",
+                    sessionId: sessionId,
+                    currentUser: currentUser,
+                    currentUserId: currentUserId,
+                    visitInfo: visitInfo,
+                    architecture: "Visit-based sessions"
+                ]
+            ]]></script>
+        </actions>
+    </service>
+
+    <!-- Debug Service -->
+    
+    <service verb="debug" noun="ComponentStatus" authenticate="false" allow-remote="true">
+        <description>Debug service to verify component is loaded and working</description>
+        <in-parameters/>
+        <out-parameters>
+            <parameter name="status" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.context.UserFacadeImpl.UserInfo
+                
+                ExecutionContext ec = context.ec
+                
+                def status = [
+                    componentLoaded: true,
+                    componentName: "mo-mcp",
+                    timestamp: ec.user.getNowTimestamp(),
+                    user: ec.user.username,
+                    userId: ec.user.userId,
+                    serviceNames: ec.service.getKnownServiceNames().findAll { it.contains("Mcp") },
+                    entityNames: ec.entity.getAllEntityNames().findAll { it.contains("ArtifactHit") }
+                ]
+                
+                ec.logger.info("=== MCP COMPONENT DEBUG ===")
+                ec.logger.info("Component status: ${status}")
+                ec.logger.info("All service names count: ${ec.service.getKnownServiceNames().size()}")
+                ec.logger.info("All entity names count: ${ec.entity.getAllEntityNames().size()}")
+                ec.logger.info("=== END MCP COMPONENT DEBUG ===")
+                
+                result.status = status
+            ]]></script>
+        </actions>
+    </service>
+
+    <!-- Helper Functions -->
+    
+    <service verb="validate" noun="Origin" authenticate="false" allow-remote="false">
+        <description>Validate Origin header for DNS rebinding protection</description>
+        <in-parameters>
+            <parameter name="origin" required="true"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="isValid" type="boolean"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                import org.moqui.impl.context.UserFacadeImpl.UserInfo
+                
+                ExecutionContext ec = context.ec
+                
+                // Allow localhost origins
+                if (origin?.startsWith("http://localhost:") || origin?.startsWith("https://localhost:")) {
+                    isValid = true
+                    return
+                }
+                
+                // Allow 127.0.0.1 origins
+                if (origin?.startsWith("http://127.0.0.1:") || origin?.startsWith("https://127.0.0.1:")) {
+                    isValid = true
+                    return
+                }
+                
+                // Allow same-origin requests (check against current host)
+                def currentHost = ec.web?.request?.getServerName()
+                def currentScheme = ec.web?.request?.getScheme()
+                def currentPort = ec.web?.request?.getServerPort()
+                
+                def expectedOrigin = "${currentScheme}://${currentHost}"
+                if ((currentScheme == "http" && currentPort != 80) || (currentScheme == "https" && currentPort != 443)) {
+                    expectedOrigin += ":${currentPort}"
+                }
+                
+                if (origin == expectedOrigin) {
+                    isValid = true
+                    return
+                }
+                
+                // Check for configured allowed origins (could be from system properties)
+                def allowedOrigins = ec.getFactory().getConfiguration().getStringList("moqui.mcp.allowed_origins", [])
+                if (allowedOrigins.contains(origin)) {
+                    isValid = true
+                    return
+                }
+                
+                isValid = false
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="convert" noun="MoquiTypeToJsonSchemaType" authenticate="false">
+        <description>Convert Moqui data types to JSON Schema types</description>
+        <in-parameters>
+            <parameter name="moquiType" required="true"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="jsonSchemaType"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                // Simple type mapping - can be expanded as needed
+                def typeMap = [
+                    "text-short": "string",
+                    "text-medium": "string", 
+                    "text-long": "string",
+                    "text-very-long": "string",
+                    "id": "string",
+                    "id-long": "string",
+                    "number-integer": "integer",
+                    "number-decimal": "number",
+                    "number-float": "number",
+                    "date": "string",
+                    "date-time": "string",
+                    "date-time-nano": "string",
+                    "boolean": "boolean",
+                    "text-indicator": "boolean"
+                ]
+                
+                jsonSchemaType = typeMap[moquiType] ?: "string"
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="execute" noun="ScreenAsMcpTool" authenticate="true" allow-remote="true" transaction-timeout="120">
+        <description>Execute a screen as an MCP tool</description>
+        <in-parameters>
+            <parameter name="screenPath" required="true"/>
+            <parameter name="parameters" type="Map"><description>Parameters to pass to the screen</description></parameter>
+            <parameter name="renderMode" default="html"><description>Render mode: text, html, xml, vuet, qvt</description></parameter>
+            <parameter name="sessionId"><description>Session ID for user context restoration</description></parameter>
+            <parameter name="subscreenName"><description>Optional subscreen name for dot notation paths</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+import org.moqui.context.ExecutionContext
+import groovy.json.JsonBuilder
+
+ExecutionContext ec = context.ec
+
+def startTime = System.currentTimeMillis()
+    // Note: Screen validation will happen during render
+    // if (!ec.screen.isScreenDefined(screenPath)) {
+    //     throw new Exception("Screen not found: ${screenPath}")
+    // }
+    
+    // Set parameters in context
+    if (parameters) {
+        ec.context.putAll(parameters)
+    }
+    
+    // Try to render screen content for LLM consumption
+    def output = null
+    def screenUrl = "http://localhost:8080/${screenPath}"
+    def isError = false
+    
+    try {
+        ec.logger.info("MCP Screen Execution: Attempting to render screen ${screenPath} using ScreenTest with proper root screen")
+        
+        // For ScreenTest to work properly, we need to use the correct root screen
+        // The screenPath should be relative to the appropriate root screen
+        def testScreenPath = screenPath
+        def rootScreen = "component://webroot/screen/webroot.xml"
+        
+        // Initialize standalone flag outside the if block
+        def targetScreenDef = null
+        def isStandalone = false
+        
+            def pathAfterComponent = screenPath.substring(12).replace('.xml','') // Remove "component://"
+            def pathParts = pathAfterComponent.split("/")
+                // If the screen path is already a full component:// path, we need to handle it differently
+        if (screenPath.startsWith("component://")) {
+            // For component:// paths, we need to use the component's root screen, not webroot
+            // Extract the component name and use its root screen
+            if (pathParts.length >= 2) {
+                def componentName = pathParts[0]
+                def remainingPath = pathParts[1..-1].join("/")
+                
+                // Check if the target screen itself is standalone FIRST
+                try {
+                    targetScreenDef = ec.screen.getScreenDefinition(screenPath)
+                    ec.logger.info("MCP Screen Execution: Target screen def for ${screenPath}: ${targetScreenDef?.getClass()?.getSimpleName()}")
+                    if (targetScreenDef?.screenNode) {
+                        def standaloneAttr = targetScreenDef.screenNode.attribute('standalone')
+                        ec.logger.info("MCP Screen Execution: Target screen ${screenPath} standalone attribute: '${standaloneAttr}'")
+                        isStandalone = standaloneAttr == "true"
+                    } else {
+                        ec.logger.warn("MCP Screen Execution: Target screen ${screenPath} has no screenNode")
+                    }
+                    ec.logger.info("MCP Screen Execution: Target screen ${screenPath} standalone=${isStandalone}")
+                    
+                    if (isStandalone) {
+                        // For standalone screens, try to render with minimal context or fall back to URL
+                        ec.logger.info("MCP Screen Execution: Standalone screen detected, will try direct rendering")
+                        rootScreen = screenPath
+                        testScreenPath = ""  // Empty path for standalone screens
+                        // We'll handle standalone screens specially below
+                    }
+                } catch (Exception e) {
+                    ec.logger.warn("MCP Screen Execution: Error checking target screen ${screenPath}: ${e.message}")
+                    ec.logger.error("MCP Screen Execution: Full exception", e)
+                }
+                
+                // Only look for component root if target is not standalone
+                if (!isStandalone) {
+                    // For component://webroot/screen/... paths, always use webroot as root
+                    if (pathAfterComponent.startsWith("webroot/screen/")) {
+                        // This is a webroot screen, use webroot as root and the rest as path
+                        rootScreen = "component://webroot/screen/webroot.xml"
+                        testScreenPath = pathAfterComponent.substring("webroot/screen/".length())
+                        // Remove any leading "webroot/" from the path since we're already using webroot as root
+                        if (testScreenPath.startsWith("webroot/")) {
+                            testScreenPath = testScreenPath.substring("webroot/".length())
+                        }
+                        ec.logger.info("MCP Screen Execution: Using webroot root for webroot screen: ${rootScreen} with path: ${testScreenPath}")
+                    } else {
+                        // For other component screens, check if this is a direct screen path (not a subscreen path)
+                        def pathSegments = remainingPath.split("/")
+                        def isDirectScreenPath = false
+                        
+                        // Try to check if the full path is a valid screen
+                        try {
+                            def directScreenDef = ec.screen.getScreenDefinition(screenPath)
+                            if (directScreenDef) {
+                                isDirectScreenPath = true
+                                ec.logger.info("MCP Screen Execution: Found direct screen path: ${screenPath}")
+                            }
+                        } catch (Exception e) {
+                            ec.logger.debug("MCP Screen Execution: Direct screen check failed for ${screenPath}: ${e.message}")
+                        }
+                        
+                        if (isDirectScreenPath) {
+                            // For direct screen paths, use the screen itself as root
+                            rootScreen = screenPath
+                            testScreenPath = ""
+                            ec.logger.info("MCP Screen Execution: Using direct screen as root: ${rootScreen}")
+                        } else {
+                            // Try to find the actual root screen for this component
+                            def componentRootScreen = null
+                            def possibleRootScreens = [
+                                "${componentName}.xml",
+                                "${componentName}Admin.xml",
+                                "${componentName}Root.xml"
+                            ]
+                            
+                            for (rootScreenName in possibleRootScreens) {
+                                def candidateRoot = "component://${componentName}/screen/${rootScreenName}"
+                                try {
+                                    def testDef = ec.screen.getScreenDefinition(candidateRoot)
+                                    if (testDef) {
+                                        componentRootScreen = candidateRoot
+                                        ec.logger.info("MCP Screen Execution: Found component root screen: ${componentRootScreen}")
+                                        break
+                                    }
+                                } catch (Exception e) {
+                                    ec.logger.debug("MCP Screen Execution: Root screen ${candidateRoot} not found: ${e.message}")
+                                }
+                            }
+                            
+                            if (componentRootScreen) {
+                                rootScreen = componentRootScreen
+                                testScreenPath = remainingPath
+                                ec.logger.info("MCP Screen Execution: Using component root ${rootScreen} for path ${testScreenPath}")
+                            } else {
+                                // For mantle and other components, try using the component's screen directory as root
+                                // This is a better fallback than webroot
+                                def componentScreenRoot = "component://${componentName}/screen/"
+                                if (pathAfterComponent.startsWith("${componentName}/screen/")) {
+                                    // Extract the screen file name from the path
+                                    def screenFileName = pathAfterComponent.substring("${componentName}/screen/".length())
+                                    rootScreen = screenPath  // Use the full path as root
+                                    testScreenPath = ""     // Empty path for direct screen access
+                                    ec.logger.info("MCP Screen Execution: Using component screen as direct root: ${rootScreen}")
+                                } else {
+                                    // Final fallback: try webroot
+                                    rootScreen = "component://webroot/screen/webroot.xml"
+                                    testScreenPath = pathAfterComponent
+                                    ec.logger.warn("MCP Screen Execution: Could not find component root for ${componentName}, using webroot fallback: ${testScreenPath}")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Fallback for malformed component paths
+                testScreenPath = pathAfterComponent
+                ec.logger.warn("MCP Screen Execution: Malformed component path, using fallback: ${testScreenPath}")
+            }
+        }
+        
+        // Handle subscreen if specified
+        if (subscreenName) {
+            ec.logger.info("MCP Screen Execution: Handling subscreen ${subscreenName} for parent ${screenPath}")
+            
+            // For subscreens, we need to modify the render path to include the subscreen
+            // The pathParts array already contains the full path, so we need to add the subscreen name
+            def subscreenPathParts = pathParts + subscreenName.split('_')
+            ec.logger.info("MCP Screen Execution: Full subscreen path parts: ${subscreenPathParts}")
+            
+            // User context should already be correct from MCP servlet restoration
+            // CustomScreenTestImpl will capture current user context automatically
+            ec.logger.info("MCP Screen Execution: Current user context - userId: ${ec.user.userId}, username: ${ec.user.username}")
+            
+            // Regular screen rendering with current user context - use our custom ScreenTestImpl
+            def screenTest = new org.moqui.mcp.CustomScreenTestImpl(ec.ecfi)
+                .rootScreen(rootScreen)
+                .renderMode(renderMode ? renderMode : "html")
+                .auth(ec.user.username) // Propagate current user to the test renderer
+            
+            ec.logger.info("MCP Screen Execution: ScreenTest object created for subscreen: ${screenTest?.getClass()?.getSimpleName()}")
+                
+            if (screenTest) {
+                def renderParams = parameters ?: [:]
+                
+                // Add current user info to render context to maintain authentication
+                renderParams.userId = ec.user.userId
+                renderParams.username = ec.user.username
+                
+                // Set user context in ScreenTest to maintain authentication
+                // Note: ScreenTestImpl may not have direct userAccountId property, 
+                // the user context should be inherited from the current ExecutionContext
+                ec.logger.info("MCP Screen Execution: Current user context - userId: ${ec.user.userId}, username: ${ec.user.username}")
+                ec.logger.info("SUBSCREEN PATH PARTS ${subscreenPathParts}")
+                
+            // Regular screen rendering with timeout for subscreen
+                
+            try {
+                // Construct the proper relative path from parent screen to target subscreen
+                // The subscreenName contains the full path from parent with underscores, convert to proper path
+                def relativePath = subscreenName.replaceAll('_','/')
+                ec.logger.info("TESTRENDER ${relativePath} ${renderParams}")
+                // For subscreens, use the full relative path from parent screen to target subscreen
+                def testRender = screenTest.render(relativePath, renderParams, "POST")
+                output = testRender.getOutput()
+                def outputLength = output?.length() ?: 0
+                ec.logger.info("MCP Screen Execution: Successfully rendered screen ${screenPath}, output length: ${output?.length() ?: 0}")
+            } catch (java.util.concurrent.TimeoutException e) {
+                throw new Exception("Screen rendering timed out after 30 seconds for ${screenPath}")
+            }
+        } else {
+            throw new Exception("ScreenTest object is null")
+        }
+        }
+    } catch (Exception e) {
+        isError = true
+        ec.logger.warn("MCP Screen Execution: Could not render screen ${screenPath}, exposing error details: ${e.message}")
+        ec.logger.warn("MCP Screen Execution: Exception details: ${e.getClass()?.getSimpleName()}: ${e.getMessage()}")
+        ec.logger.error("MCP Screen Execution: Full exception for ${screenPath}", e)
+        
+        // Expose detailed error information instead of URL fallback
+        def errorDetails = []
+        errorDetails << "SCREEN RENDERING ERROR"
+        errorDetails << "======================"
+        errorDetails << "Screen Path: ${screenPath}"
+        errorDetails << "Error Type: ${e.getClass()?.getSimpleName()}"
+        errorDetails << "Error Message: ${e.getMessage()}"
+        errorDetails << ""
+        
+        // Add stack trace for debugging (limited depth for readability)
+        if (e.getStackTrace()) {
+            errorDetails << "Stack Trace (top 10 frames):"
+            e.getStackTrace().take(10).eachWithIndex { stackTrace, index ->
+                errorDetails << "  ${index + 1}. ${stackTrace.toString()}"
+            }
+            if (e.getStackTrace().size() > 10) {
+                errorDetails << "  ... and ${e.getStackTrace().size() - 10} more frames"
+            }
+        }
+        
+        // Add cause information if available
+        def cause = e.getCause()
+        if (cause) {
+            errorDetails << ""
+            errorDetails << "Root Cause: ${cause.getClass()?.getSimpleName()}: ${cause.getMessage()}"
+        }
+        
+        // Add context information
+        errorDetails << ""
+        errorDetails << "Context Information:"
+        errorDetails << "- User: ${ec.user.username} (${ec.user.userId})"
+        errorDetails << "- Render Mode: ${renderMode}"
+        errorDetails << "- Parameters: ${parameters ?: 'none'}"
+        errorDetails << "- Execution Time: ${((System.currentTimeMillis() - startTime) / 1000.0)}s"
+        
+        // Add troubleshooting suggestions
+        errorDetails << ""
+        errorDetails << "Troubleshooting Suggestions:"
+        errorDetails << "1. Check if the screen path is correct and the screen exists"
+        errorDetails << "2. Verify user has permission to access this screen"
+        errorDetails << "3. Check if all required parameters are provided"
+        errorDetails << "4. Verify screen dependencies and data access"
+        errorDetails << "5. Check server logs for more detailed error information"
+        
+        output = errorDetails.join("\n")
+    }
+    
+    // Helper function to convert web paths to MCP tool names
+    def convertWebPathToMcpTool = { path ->
+        try {
+            // Handle simple catalog paths (dropdown menu items)
+            if (path == "Category" || path.startsWith("Category/")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_Category"
+            } else if (path == "Feature" || path.startsWith("Feature/")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_Feature"
+            } else if (path == "FeatureGroup" || path.startsWith("FeatureGroup/")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_FeatureGroup"
+            } else if (path == "Product" || path.startsWith("Product/")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_Product"
+            } else if (path.startsWith("Search")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Search"
+            }
+            
+            // Handle full catalog paths
+            if (path.startsWith("Product/FindProduct")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_Product"
+            } else if (path.startsWith("Category/FindCategory")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_Category"  
+            } else if (path.startsWith("Feature/FindFeature")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_Feature"
+            } else if (path.startsWith("FeatureGroup/FindFeatureGroup")) {
+                return "screen_SimpleScreens_screen_SimpleScreens_Catalog_FeatureGroup"
+            }
+            
+            // Handle PopCommerce Admin paths
+            if (path.startsWith("PopcAdmin/")) {
+                def cleanPath = path.replace("PopcAdmin/", "PopCommerceAdmin/")
+                def toolName = "screen_PopCommerce_screen_" + cleanPath.replace("/", "_")
+                return toolName
+            }
+            
+            // Handle SimpleScreens paths
+            if (path.startsWith("apps/")) {
+                def cleanPath = path.replace("apps/", "")
+                def toolName = "screen_SimpleScreens_screen_SimpleScreens_" + cleanPath.replace("/", "_")
+                return toolName
+            }
+            
+            return null
+        } catch (Exception e) {
+            ec.logger.debug("Error converting web path ${path} to MCP tool: ${e.message}")
+            return null
+        }
+    }
+    
+    def executionTime = (System.currentTimeMillis() - startTime) / 1000.0
+    
+    // Convert web URLs to MCP tool suggestions to keep users in MCP ecosystem
+    def processedOutput = output
+    if (output && !isError) {
+        try {
+            // Convert common web URLs to MCP tool suggestions
+            processedOutput = output.replaceAll(/http:\/\/localhost:8080\/([^\s"'>]+)/) { match ->
+                def path = match[1]
+                def toolName = convertWebPathToMcpTool(path)
+                if (toolName) {
+                    return "MCP_TOOL:${toolName}"
+                } else {
+                    return match[0] // Keep original if no MCP tool found
+                }
+            }
+            
+            ec.logger.info("MCP Screen Execution: Converted web URLs to MCP tool suggestions for ${screenPath}")
+        } catch (Exception e) {
+            ec.logger.warn("MCP Screen Execution: Error converting URLs to MCP tools: ${e.message}")
+            // Keep original output if conversion fails
+        }
+    }
+    
+    // Return screen result directly as content array (standard MCP flow)
+    def content = []
+    
+    // Add execution status as first content item
+    /*
+    content << [
+        type: "text",
+        text: "Screen execution completed for ${screenPath} in ${executionTime}s"
+    ]
+    */
+    
+    // Add screen HTML as main content
+    content << [
+        type: "text",
+        text: processedOutput,
+        screenPath: screenPath,
+        screenUrl: screenUrl,
+        executionTime: executionTime,
+        isError: isError
+    ]
+    
+    result = [
+        content: content,
+        isError: false
+    ]
+    
+    ec.logger.info("MCP Screen Execution: Returned result directly for screen ${screenPath} in ${executionTime}s")
+            ]]></script>
+        </actions>
+    </service>
+
+    <service verb="mcp" noun="ResourcesTemplatesList" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP resources/templates/list request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                // For now, return empty templates list - can be extended later
+                def templates = []
+                
+                result = [resourceTemplates: templates]
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="mcp" noun="ResourcesSubscribe" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP resources/subscribe request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="uri" required="true"><description>Resource URI to subscribe to</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                ec.logger.info("Resource subscription requested for URI: ${uri}, sessionId: ${sessionId}")
+                
+                // For now, just return success - actual subscription tracking could be added
+                result = [subscribed: true, uri: uri]
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="mcp" noun="ResourcesUnsubscribe" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP resources/unsubscribe request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="uri" required="true"><description>Resource URI to unsubscribe from</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                ec.logger.info("Resource unsubscription requested for URI: ${uri}, sessionId: ${sessionId}")
+                
+                // For now, just return success - actual subscription tracking could be added
+                result = [unsubscribed: true, uri: uri]
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="mcp" noun="PromptsList" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP prompts/list request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                // For now, return empty prompts list - can be extended later
+                def prompts = []
+                
+                result = [prompts: prompts]
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="mcp" noun="PromptsGet" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP prompts/get request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="name" required="true"><description>Prompt name to retrieve</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                ec.logger.info("Prompt requested: ${name}, sessionId: ${sessionId}")
+                
+                // For now, return not found - can be extended later
+                result = [error: "Prompt not found: ${name}"]
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="mcp" noun="RootsList" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP roots/list request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                // For now, return empty roots list - can be extended later
+                def roots = []
+                
+                result = [roots: roots]
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="mcp" noun="SamplingCreateMessage" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP sampling/createMessage request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="messages" type="List"><description>List of messages to sample</description></parameter>
+            <parameter name="maxTokens" type="Integer"><description>Maximum tokens to generate</description></parameter>
+            <parameter name="temperature" type="BigDecimal"><description>Sampling temperature</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                ec.logger.info("Sampling createMessage requested for sessionId: ${sessionId}")
+                
+                // For now, return not implemented - can be extended with actual LLM integration
+                result = [error: "Sampling not implemented"]
+            ]]></script>
+        </actions>
+    </service>
+    
+    <service verb="mcp" noun="ElicitationCreate" authenticate="false" allow-remote="true" transaction-timeout="30">
+        <description>Handle MCP elicitation/create request</description>
+        <in-parameters>
+            <parameter name="sessionId"/>
+            <parameter name="prompt"><description>Prompt for elicitation</description></parameter>
+            <parameter name="context"><description>Context for elicitation</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="result" type="Map"/>
+        </out-parameters>
+        <actions>
+            <script><![CDATA[
+                import org.moqui.context.ExecutionContext
+                
+                ExecutionContext ec = context.ec
+                
+                ec.logger.info("Elicitation create requested for sessionId: ${sessionId}")
+                
+                // For now, return not implemented - can be extended later
+                result = [error: "Elicitation not implemented"]
+            ]]></script>
+        </actions>
+    </service>
+</services>
